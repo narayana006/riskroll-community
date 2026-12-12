@@ -1,5 +1,11 @@
 # RiskRoll Community
 
+[![PyPI](https://img.shields.io/pypi/v/riskroll)](https://pypi.org/project/riskroll/)
+[![Python](https://img.shields.io/pypi/pyversions/riskroll)](https://pypi.org/project/riskroll/)
+[![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue)](LICENSE)
+
+![RiskRoll Community in 40 seconds: find what's broken, preview a rollback, roll back safely, and gate CI](docs/demo.gif)
+
 **See which Kubernetes Deployments are unhealthy and why, and roll one back safely, from one small command-line tool.**
 
 RiskRoll Community reads your Deployments and Pods and reports plainly what is wrong: missed progress deadlines, crash loops, image-pull errors and Pods that cannot be scheduled. When you need to undo a release, `riskroll rollback` shows you what will happen first and changes nothing until you add `--execute`.
