@@ -6,6 +6,7 @@ import time
 from pathlib import Path
 
 from .history import (
+    REVISION,
     changed_fields,
     deployment,
     fingerprint,
@@ -51,9 +52,19 @@ def reviewed_metadata(meta):
     return {k: v for k, v in meta.items() if k not in ignored}
 
 
+def verification_metadata(meta):
+    """The controller advances the revision separately from other metadata."""
+    stable = reviewed_metadata(meta)
+    stable["annotations"] = {
+        k: v for k, v in mapping(meta.get("annotations"), "annotations").items() if k != REVISION
+    }
+    return stable
+
+
 def check_replacement(obj, meta, expected_spec):
     actual = deployment(obj, meta["namespace"], meta["name"])
-    if actual["uid"] != meta["uid"] or obj["spec"] != expected_spec:
+    actual_spec = {**obj["spec"], "template": pod_template(obj)}
+    if actual["uid"] != meta["uid"] or actual_spec != expected_spec:
         raise InputError("server returned a different Deployment or template")
     if reviewed_metadata(actual) != reviewed_metadata(meta):
         raise InputError("unexpected Deployment metadata change during template replacement")
@@ -75,6 +86,11 @@ def verify(api, resource, applied, result):
     old = result["from_revision"]
     expected = old + 1
     result["expected_revision"] = expected
+    scale_history = [applied["spec"].get("replicas", 1)]
+    result["replica_goals"] = scale_history
+    last_generation = base["generation"]
+    last_revision = old
+    stable_metadata = verification_metadata(base)
     while True:
         obj = read(api, resource, timeout=remaining(deadline))
         remaining(deadline)
@@ -84,22 +100,29 @@ def verify(api, resource, applied, result):
             meta["uid"] != base["uid"]
             or obj["spec"].get("template") != applied["spec"]["template"]
             or number not in (old, expected)
+            or number < last_revision
         ):
             result["rollout"] = "superseded"
             raise InputError("another rollout replaced the reviewed Deployment or template")
-        # Scaling keeps the same rollout. Other spec edits require operator review.
         desired = obj["spec"].get("replicas", 1)
-        scaled = desired != applied["spec"].get("replicas", 1)
-        comparable = {**applied["spec"], "replicas": desired}
+        if desired != scale_history[-1]:
+            scale_history.append(desired)
+        row = deployment_row(obj, False)
+        result.update(
+            observed_state=row["state"], desired_replicas=desired, scaled=len(scale_history) > 1
+        )
+        # Allow an increment for each observed scale transition and at most
+        # one for the controller revision. Reject unrelated configuration edits.
         if (
-            comparable != {**obj["spec"], "replicas": desired}
-            or meta["generation"] < base["generation"]
-            or (not scaled and meta["generation"] > base["generation"] + 1)
+            {**applied["spec"], "replicas": desired} != {**obj["spec"], "replicas": desired}
+            or verification_metadata(meta) != stable_metadata
+            or meta["generation"] < last_generation
+            or meta["generation"] > base["generation"] + len(scale_history)
         ):
             result["rollout"] = "drift"
             raise InputError("Deployment changed beyond the expected revision or scale update")
-        row = deployment_row(obj, False)
-        result.update(observed_state=row["state"], desired_replicas=desired, scaled=scaled)
+        last_generation = meta["generation"]
+        last_revision = number
         if number == expected and row["observed_generation"] == meta["generation"]:
             if row["state"] == "ready":
                 remaining(deadline)

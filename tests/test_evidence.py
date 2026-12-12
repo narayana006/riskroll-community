@@ -74,7 +74,11 @@ class EvidenceTests(unittest.TestCase):
     def test_smoke_rejects_unchanged_templates_even_in_optimized_mode(self):
         output = io.StringIO()
         with (
-            patch("subprocess.check_output", return_value='{"spec":{"template":{}}}'),
+            patch(
+                "subprocess.check_output",
+                return_value='{"metadata":{"resourceVersion":"1"},"status":{},"spec":{"template":{}}}',
+            ),
+            patch("scripts.kind_smoke.time.sleep"),
             patch("subprocess.run", side_effect=AssertionError),
             contextlib.redirect_stdout(output),
             self.assertRaisesRegex(RuntimeError, "identical"),

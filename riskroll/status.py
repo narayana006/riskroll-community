@@ -4,41 +4,54 @@ from .inputs import InputError, array, complete_list, decode, integer, mapping, 
 from .kube import Kubernetes, resource_name
 
 
-def rollout_state(meta, paused, generation, observed, replicas, conditions):
+def rollout_state(meta, paused, generation, observed, replicas, conditions, progress_reason):
     if meta.get("deletionTimestamp"):
         return "terminating"
     if observed != generation:
         return "unknown"
     total = replicas["replicas"]
     desired = replicas["desired"]
+    complete_counts = all(
+        replicas[k] == desired
+        for k in ("replicas", "updatedReplicas", "readyReplicas", "availableReplicas")
+    )
+    # Check the evidence before trusting even an explicit failure condition.
     # Surge can raise total above desired. Compare subsets to the actual total.
     if (
         replicas["availableReplicas"] > replicas["readyReplicas"]
         or replicas["readyReplicas"] > total
         or replicas["updatedReplicas"] > total
+        or (complete_counts and replicas["unavailableReplicas"])
     ):
         return "unknown"
-    if any(conditions.get(k) == "Unknown" for k in ("Available", "Progressing", "ReplicaFailure")):
+
+    progressing = conditions.get("Progressing")
+    normal_pause = paused and progress_reason == "DeploymentPaused"
+    if (
+        conditions.get("Available") == "Unknown"
+        or conditions.get("ReplicaFailure") == "Unknown"
+        or (progressing == "Unknown" and not normal_pause)
+    ):
         return "unknown"
-    if conditions.get("ReplicaFailure") == "True":
+    # Kubernetes preserves a missed deadline when an operator pauses a rollout.
+    if conditions.get("ReplicaFailure") == "True" or progressing == "False":
+        return "degraded"
+    # A completed rollout can retain its completion reason after losing availability.
+    if (
+        desired
+        and conditions.get("Available") == "False"
+        and progressing == "True"
+        and progress_reason == "NewReplicaSetAvailable"
+    ):
         return "degraded"
     if paused:
         return "paused"
-    if conditions.get("Progressing") == "False":
-        return "degraded"
     if desired and not ({"Available", "Progressing"} & conditions.keys()):
         return "unknown"
-    if all(
-        replicas[k] == desired
-        for k in ("replicas", "updatedReplicas", "readyReplicas", "availableReplicas")
-    ):
-        if replicas["unavailableReplicas"]:
-            return "unknown"
+    if complete_counts:
         if desired == 0:
             return "scaled_down"
-        if conditions.get("Available") == "True":
-            return "ready"
-        return "unknown"
+        return "ready" if conditions.get("Available") == "True" else "unknown"
     return "progressing"
 
 
@@ -73,6 +86,7 @@ def deployment_row(item, typed_list):
         },
     }
     conditions = {}
+    progress_reason = None
     evidence = []
     for raw in array(status.get("conditions", []), "status.conditions"):
         c = mapping(raw, "condition")
@@ -80,6 +94,8 @@ def deployment_row(item, typed_list):
         value = c.get("status")
         if kind in conditions or value not in ("True", "False", "Unknown"):
             raise InputError("duplicate condition or invalid condition status")
+        if kind == "Progressing":
+            progress_reason = c.get("reason")
         conditions[kind] = value
         evidence.append({"type": kind, "status": value, "reason": c.get("reason")})
     return {
@@ -87,7 +103,9 @@ def deployment_row(item, typed_list):
         "name": resource_name(meta.get("name"), "deployment name"),
         "generation": generation,
         "observed_generation": observed,
-        "state": rollout_state(meta, paused, generation, observed, replicas, conditions),
+        "state": rollout_state(
+            meta, paused, generation, observed, replicas, conditions, progress_reason
+        ),
         "replicas": replicas,
         "conditions": sorted(evidence, key=lambda c: c["type"]),
     }

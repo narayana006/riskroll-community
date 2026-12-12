@@ -46,11 +46,11 @@ Each Deployment gets one state:
 |---|---|
 | `ready` | All desired replicas are updated and available |
 | `progressing` | A rollout is still under way |
-| `degraded` | Kubernetes reports a missed progress deadline or a replica failure |
-| `paused` | The rollout is paused |
+| `degraded` | Kubernetes reports a missed deadline, replica failure, or loss of minimum availability after rollout completion |
+| `paused` | The rollout was paused without an outstanding failure |
 | `scaled_down` | Zero replicas are requested |
 | `terminating` | The Deployment is being deleted |
-| `unknown` | The controller has not yet observed the latest change, or a condition is unknown |
+| `unknown` | The controller observation is stale, incomplete or contradictory |
 
 ### Use it as a CI gate
 
@@ -65,7 +65,7 @@ riskroll status --kubeconfig ~/.kube/config --context my-context --namespace my-
 | No gate | Valid input. Reports health without stopping the pipeline. |
 | `--expect namespace/name` | Every named Deployment is present and ready. Other workloads are ignored unless another gate is set. |
 | `--require-ready` | At least one Deployment exists and every Deployment is ready. |
-| `--fail-on-unhealthy` | At least one Deployment exists and none is degraded or unknown. Progressing, paused, terminating and scaled-down states can pass. |
+| `--fail-on-unhealthy` | At least one Deployment exists and none is degraded or unknown. Progressing, paused, terminating and scaled-down states can pass. A missed deadline still fails after a pause. |
 
 All selected gates must pass. In 0.2.0, **empty and Pod-only reports fail every gate**. Pod diagnostics alone do not decide Deployment readiness. A nonempty continuation token, a positive remaining item count or duplicate JSON keys invalidate the input. Conflicting replica observations cannot establish readiness. The check reads one snapshot. It does not wait for an ongoing release.
 
@@ -98,7 +98,7 @@ riskroll rollback web --kubeconfig ~/.kube/config --context my-context --namespa
 riskroll rollback web --kubeconfig ~/.kube/config --context my-context --namespace my-app --execute --confirm PREVIEW_ID
 ```
 
-4. RiskRoll rechecks the plan and tests the UID, generation and resource version in the write itself. It polls for up to two minutes for the restored template, the expected new revision, controller observation and ready replicas. Restoring revision 1 from revision 2 normally produces revision 3. If an autoscaler changes the replica count during verification, RiskRoll checks the new target and reports `scaled` and `desired_replicas`. Check application health separately.
+4. RiskRoll rechecks the plan and tests the UID, generation and resource version in the write itself. It polls for up to two minutes for the restored template, the expected new revision, controller observation and ready replicas. Restoring revision 1 from revision 2 normally produces revision 3. If an autoscaler changes the replica count during verification, RiskRoll checks the new target and reports `scaled`, the latest `desired_replicas` and the observed sequence in `replica_goals`. Unrelated changes to Deployment labels or annotations stop verification with `drift`. Check application health separately.
 
 ### If execution stops
 
@@ -147,7 +147,7 @@ RiskRoll grew out of research on evidence-based automation in incident response:
 python3 -m unittest discover -s tests
 ```
 
-For an optional integration test, start Docker and install kind and kubectl. The script creates a disposable cluster with a separate kubeconfig, tests rollback, concurrent scaling and an overlapping deployment, and deletes that cluster. Run from the repo root.
+For an optional integration test, start Docker and install kind and kubectl. The script creates a disposable cluster with a separate kubeconfig, tests rollback, repeated scaling, metadata changes and an overlapping deployment, and deletes that cluster. Run from the repo root.
 
 ```bash
 docker pull nginx:stable-alpine

@@ -374,3 +374,72 @@ class RollbackTests(unittest.TestCase):
             )
         self.assertEqual(report["observed_state"], "unknown")
         self.assertEqual(report["rollout"], "unverified")
+
+    def test_conflicting_counts_override_failure_conditions(self):
+        for condition, value in [("Progressing", "False"), ("ReplicaFailure", "True")]:
+            obj = deployment()
+            obj["status"]["unavailableReplicas"] = 1
+            obj["status"]["conditions"].append({"type": condition, "status": value})
+            for flags in ([], ["--execute", "--confirm", "old"]):
+                report = self.invoke([obj], *flags, expected=2)
+                self.assertEqual(report["source_health"]["state"], "unknown")
+                self.assertEqual(report["write"], "not_attempted")
+                self.assertNotIn("preview_id", report)
+                self.assertFalse(self.patches)
+
+    def test_scale_up_and_back_to_initial_target(self):
+        flags = self.execution()
+        for intermediate in (4, 5):
+            bigger = deployment(1, 3, intermediate)
+            bigger["spec"]["replicas"] = 2
+            final = deployment(1, 3, intermediate + 1)
+            with patch("riskroll.rollback.time.sleep"):
+                report = self.invoke(
+                    [deployment(), replicas(), replacement(), replacement(), bigger, final], *flags
+                )
+            self.assertEqual(report["replica_goals"], [1, 2, 1])
+            self.assertEqual(report["desired_replicas"], 1)
+            self.assertTrue(report["scaled"])
+            self.assertEqual(report["rollout"], "complete")
+
+    def test_verification_rejects_unreviewed_metadata_after_write(self):
+        flags = self.execution()
+        for field in ("annotations", "labels"):
+            final = deployment(1, 3, 4)
+            final["metadata"].setdefault(field, {})["example.org/change"] = "private-value"
+            report = self.invoke(
+                [deployment(), replicas(), replacement(), replacement(), final], *flags, expected=2
+            )
+            self.assertEqual(report["rollout"], "drift")
+            self.assertEqual(report["desired_replicas"], 1)
+            self.assertTrue(report["changed"])
+            self.assertNotIn("verified_revision", report)
+
+    def test_typed_history_without_repeated_types(self):
+        typed = replicas()
+        typed.update(kind="ReplicaSetList", apiVersion="apps/v1")
+        for item in typed["items"]:
+            del item["kind"], item["apiVersion"]
+        report = self.invoke([deployment(), typed, replacement()])
+        self.assertEqual(report["to_revision"], 1)
+        for key, value in [("kind", "StatefulSet"), ("apiVersion", "v1")]:
+            wrong = deepcopy(typed)
+            wrong["items"][0][key] = value
+            self.invoke([deployment(), wrong], expected=2)
+            self.assertFalse(self.patches)
+        typed.update(kind="List", apiVersion="v1")
+        self.invoke([deployment(), typed], expected=2)
+        self.assertFalse(self.patches)
+
+    def test_template_with_no_labels(self):
+        obj, listing, preview = deployment(), replicas(), replacement()
+        for item in (obj, preview):
+            item["spec"]["template"]["metadata"] = {}
+            item["spec"]["selector"] = {
+                "matchExpressions": [{"key": "absent", "operator": "DoesNotExist"}]
+            }
+        for rs in listing["items"]:
+            del rs["spec"]["template"]["metadata"]["labels"]["app"]
+        report = self.invoke([obj, listing, preview])
+        self.assertIn("preview_id", report)
+        self.assertNotIn("metadata", self.patches[0][-1]["value"])

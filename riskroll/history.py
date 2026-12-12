@@ -43,7 +43,7 @@ def changed_fields(before, after):
     """Show field names down to container fields, without printing nested values."""
     paths = []
     for group in ("metadata", "spec"):
-        a, b = before[group], after[group]
+        a, b = before.get(group, {}), after.get(group, {})
         for key in sorted(a.keys() | b.keys()):
             if a.get(key) == b.get(key):
                 continue
@@ -62,9 +62,14 @@ def changed_fields(before, after):
 
 def pod_template(obj, *, replica_set=False):
     template = deepcopy(mapping(mapping(obj.get("spec"), "spec").get("template"), "template"))
-    labels = mapping(mapping(template.get("metadata"), "template metadata").get("labels"), "labels")
+    metadata = mapping(template.get("metadata", {}), "template metadata")
+    labels = mapping(metadata.get("labels", {}), "labels")
     if replica_set:
         labels.pop("pod-template-hash", None)
+    if not labels:
+        metadata.pop("labels", None)
+    if not metadata:
+        template.pop("metadata", None)
     images(template)
     return template
 
@@ -94,6 +99,7 @@ def resolve_history(listing, meta, current, requested):
         ("apps/v1", "ReplicaSetList"),
     ):
         raise InputError("expected a ReplicaSet list")
+    typed = listing["kind"] == "ReplicaSetList"
     history = {}
     for item in complete_list(listing):
         rs = mapping(item, "ReplicaSet")
@@ -107,8 +113,8 @@ def resolve_history(listing, meta, current, requested):
             or controllers[0].get("kind") != "Deployment"
             or controllers[0].get("name") != meta["name"]
             or info.get("namespace") != meta["namespace"]
-            or rs.get("apiVersion") != "apps/v1"
-            or rs.get("kind") != "ReplicaSet"
+            or rs.get("apiVersion", "apps/v1" if typed else None) != "apps/v1"
+            or rs.get("kind", "ReplicaSet" if typed else None) != "ReplicaSet"
         ):
             raise InputError("unexpected ReplicaSet identity")
         if info.get("deletionTimestamp"):

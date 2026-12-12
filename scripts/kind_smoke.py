@@ -38,6 +38,18 @@ def exercise(config, context, image, cli, namespace="default"):
 
     def wait_ready():
         kube("rollout", "status", "deployment/web", "--timeout=90s")
+        # Rollout status can finish while the controller is still updating
+        # resourceVersion as previous Pods terminate. Start from a quiet baseline.
+        deadline = time.monotonic() + 30
+        version = None
+        while time.monotonic() < deadline:
+            obj = json.loads(kube("get", "deployment/web", "-o", "json"))
+            current = obj["metadata"]["resourceVersion"]
+            if current == version and not obj["status"].get("terminatingReplicas"):
+                return
+            version = current
+            time.sleep(1)
+        raise RuntimeError("test Deployment did not settle before preview")
 
     kube("create", "deployment", "web", "--image", image)
     wait_ready()
@@ -66,7 +78,7 @@ def exercise(config, context, image, cli, namespace="default"):
     kube("patch", "deployment/web", "--type=merge", "-p", '{"spec":{"minReadySeconds":15}}')
     wait_ready()
 
-    def during_verification(target, action, expected):
+    def during_verification(target, action, expected, follow_up=None):
         preview = rollback()
         cmd = [
             *cli,
@@ -88,6 +100,10 @@ def exercise(config, context, image, cli, namespace="default"):
                         raise RuntimeError("rollback did not apply in time")
                     time.sleep(0.2)
                 kube(*action)
+                if follow_up:
+                    # Give the CLI time to observe the intermediate target.
+                    time.sleep(3)
+                    kube(*follow_up)
                 out, err = proc.communicate(timeout=65)
                 check(proc.returncode == expected, (out, err))
                 return json.loads(out)
@@ -102,6 +118,22 @@ def exercise(config, context, image, cli, namespace="default"):
     )
     check(template() == second, "scaling changed the restored template")
     print("PASS verified two replicas after concurrent scaling", flush=True)
+
+    returned = during_verification(
+        first,
+        ["scale", "deployment/web", "--replicas=1"],
+        0,
+        follow_up=["scale", "deployment/web", "--replicas=2"],
+    )
+    check(returned["replica_goals"] == [2, 1, 2] and returned["desired_replicas"] == 2, returned)
+    print("PASS verified a return to the original scale", flush=True)
+
+    drift = during_verification(
+        second, ["annotate", "deployment/web", "example.org/review=changed"], 2
+    )
+    check(drift["rollout"] == "drift" and drift["changed"] is True, drift)
+    print("PASS detected annotation drift during verification", flush=True)
+    wait_ready()
 
     report = during_verification(
         first, ["set", "env", "deployment/web", "EXAMPLE_VERSION=competing"], 2

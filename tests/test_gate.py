@@ -100,3 +100,37 @@ class GateTests(unittest.TestCase):
         )
         self.report(rows, "--expect", "web", expected=2)
         self.report([ready(), ready()], "--require-ready", expected=2)
+
+    def test_completed_rollout_loses_minimum_availability(self):
+        obj = ready()
+        obj["status"].update(
+            readyReplicas=0,
+            availableReplicas=0,
+            unavailableReplicas=1,
+            conditions=[
+                {"type": "Available", "status": "False", "reason": "MinimumReplicasUnavailable"},
+                {"type": "Progressing", "status": "True", "reason": "NewReplicaSetAvailable"},
+            ],
+        )
+        for flags in (["--fail-on-unhealthy"], ["--require-ready"], ["--expect", "shop/web"]):
+            report = self.report([obj], *flags, expected=1)
+            self.assertEqual(report["deployments"][0]["state"], "degraded")
+        obj["status"]["conditions"][1]["reason"] = "ReplicaSetUpdated"
+        report = self.report([obj], "--fail-on-unhealthy", expected=0)
+        self.assertEqual(report["deployments"][0]["state"], "progressing")
+
+    def test_pause_preserves_failure_and_unknown_conditions(self):
+        for paused, value, reason, state in [
+            (True, "Unknown", "DeploymentPaused", "paused"),
+            (True, "False", "ProgressDeadlineExceeded", "degraded"),
+            (True, "Unknown", "Other", "unknown"),
+            (False, "Unknown", "DeploymentPaused", "unknown"),
+        ]:
+            obj = ready()
+            obj["spec"]["paused"] = paused
+            obj["status"]["conditions"].append(
+                {"type": "Progressing", "status": value, "reason": reason}
+            )
+            report = self.report([obj], "--fail-on-unhealthy", expected=int(state != "paused"))
+            self.assertEqual(report["deployments"][0]["state"], state)
+            self.report([obj], "--require-ready", expected=1)
