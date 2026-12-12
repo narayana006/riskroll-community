@@ -78,6 +78,7 @@ class RollbackTests(unittest.TestCase):
         replies = iter(responses)
         self.calls = []
         self.patches = []
+        self.timeouts = []
 
         def fake(cmd, **kwargs):
             self.assertEqual(
@@ -93,6 +94,7 @@ class RollbackTests(unittest.TestCase):
                     "--request-timeout=15s",
                 ],
             )
+            self.timeouts.append(kwargs["timeout"])
             self.calls.append(cmd[8:])
             if cmd[8] == "patch":
                 path = Path(cmd[cmd.index("--patch-file") + 1])
@@ -126,7 +128,7 @@ class RollbackTests(unittest.TestCase):
 
     def execution(self):
         result = self.invoke([deployment(), replicas(), replacement()])
-        return ["--execute", "--confirm", result["preview_id"]]
+        return ["--execute", "--confirm", result["preview_id"], "--allow-healthy"]
 
     def test_rejects_partial_and_unconfirmed_execution(self):
         for flag in ("--execute", "--confirm"):
@@ -242,7 +244,7 @@ class RollbackTests(unittest.TestCase):
 
     def test_superseded_even_if_new_rollout_is_ready(self):
         flags = self.execution()
-        for newer in [deployment(3, 3, 4), deployment(1, 4, 4), deployment(1, 3, 8)]:
+        for newer in [deployment(3, 3, 4), deployment(1, 4, 4)]:
             result = self.invoke(
                 [deployment(), replicas(), replacement(), replacement(), newer], *flags, expected=2
             )
@@ -254,10 +256,121 @@ class RollbackTests(unittest.TestCase):
         flags = self.execution()
         stale = deployment(1, 3, 4)
         stale["status"]["observedGeneration"] = 2
-        with patch("riskroll.rollback.time.monotonic", side_effect=[0, 121]):
+        with patch("riskroll.rollback.time.monotonic", side_effect=[0, 1, 2, 121]):
             report = self.invoke(
                 [deployment(), replicas(), replacement(), replacement(), stale], *flags, expected=2
             )
         self.assertIn("timed out", report["error"])
         self.assertEqual(report["rollout"], "unverified")
         self.assertTrue(report["changed"])
+
+    def test_confirmation_expires_on_recovery_or_missing_evidence(self):
+        failed = deployment()
+        failed["status"].update(
+            readyReplicas=0,
+            availableReplicas=0,
+            conditions=[
+                {"type": "Progressing", "status": "False", "reason": "ProgressDeadlineExceeded"}
+            ],
+        )
+        preview = self.invoke([failed, replicas(), replacement()])
+        self.assertEqual(preview["source_health"]["state"], "degraded")
+        execute = ["--execute", "--confirm", preview["preview_id"]]
+        for status in (
+            deployment()["status"],
+            {},
+            {"observedGeneration": 1},
+            {**deployment()["status"], "unavailableReplicas": 1},
+        ):
+            current = deployment()
+            current["status"] = status
+            current["metadata"]["resourceVersion"] = "777"
+            result = self.invoke([current, replicas()], *execute, "--allow-healthy", expected=2)
+            self.assertEqual(result["write"], "not_attempted")
+            self.assertFalse(self.patches)
+        failed["metadata"]["resourceVersion"] = "888"
+        report = self.invoke(
+            [failed, replicas(), replacement(), replacement(), deployment(1, 3, 4)], *execute
+        )
+        self.assertEqual(report["rollout"], "complete")
+
+    def test_healthy_execution_requires_explicit_opt_in(self):
+        flags = self.execution()
+        report = self.invoke([deployment(), replicas()], *flags[:-1], expected=2)
+        self.assertIn("--allow-healthy", report["error"])
+        self.assertFalse(self.patches)
+
+    def test_reject_partial_replica_history(self):
+        listing = replicas()
+        listing["metadata"] = {"continue": "another-page"}
+        report = self.invoke([deployment(), listing], expected=2)
+        self.assertIn("incomplete", report["error"])
+        self.assertFalse(self.patches)
+
+    def test_reject_metadata_side_effects_before_and_after_write(self):
+        flags = self.execution()
+        for key in ("labels", "annotations"):
+            modified = replacement()
+            modified["metadata"].setdefault(key, {})["example.org/example"] = "private-value"
+            report = self.invoke([deployment(), replicas(), modified], *flags, expected=2)
+            self.assertEqual(report["write"], "not_attempted")
+            self.assertIn("metadata", report["error"])
+            report = self.invoke(
+                [deployment(), replicas(), replacement(), modified], *flags, expected=2
+            )
+            self.assertEqual(report["write"], "acknowledged")
+            self.assertIsNone(report["changed"])
+        bookkeeping = replacement()
+        bookkeeping["metadata"]["managedFields"] = [{"manager": "example"}]
+        self.assertIn("preview_id", self.invoke([deployment(), replicas(), bookkeeping]))
+
+    def test_wait_for_new_replica_goal_after_scaling(self):
+        flags = self.execution()
+        scaled = deployment(1, 3, 5)
+        scaled["spec"]["replicas"] = 2
+        ready = deepcopy(scaled)
+        ready["status"].update(replicas=2, updatedReplicas=2, availableReplicas=2, readyReplicas=2)
+        with patch("riskroll.rollback.time.sleep") as sleep:
+            report = self.invoke(
+                [deployment(), replicas(), replacement(), replacement(), scaled, ready], *flags
+            )
+        sleep.assert_called_once()
+        self.assertTrue(report["scaled"])
+        self.assertEqual(report["desired_replicas"], 2)
+        self.assertEqual(report["verified_revision"], 3)
+
+    def test_non_rollout_drift_is_not_success_or_supersession(self):
+        flags = self.execution()
+        edited = deployment(1, 3, 4)
+        edited["spec"]["minReadySeconds"] = 10
+        for obj in (edited, deployment(1, 3, 8)):
+            report = self.invoke(
+                [deployment(), replicas(), replacement(), replacement(), obj], *flags, expected=2
+            )
+            self.assertEqual(report["rollout"], "drift")
+
+    def test_late_ready_read_never_verifies_and_budget_limits_command(self):
+        flags = self.execution()
+        with patch("riskroll.rollback.time.monotonic", side_effect=[0, 119, 129]):
+            report = self.invoke(
+                [deployment(), replicas(), replacement(), replacement(), deployment(1, 3, 4)],
+                *flags,
+                expected=2,
+            )
+        self.assertEqual(self.timeouts[-1], 1)
+        self.assertEqual(report["write"], "acknowledged")
+        self.assertEqual(report["rollout"], "unverified")
+        self.assertIn("timed out", report["error"])
+
+    def test_conflicting_availability_cannot_verify(self):
+        flags = self.execution()
+        conflict = deployment(1, 3, 4)
+        conflict["status"]["unavailableReplicas"] = 1
+        with patch("riskroll.rollback.time.monotonic", side_effect=[0, 1, 2, 121]):
+            report = self.invoke(
+                [deployment(), replicas(), replacement(), replacement(), conflict],
+                *flags,
+                expected=2,
+            )
+        self.assertEqual(report["observed_state"], "unknown")
+        self.assertEqual(report["rollout"], "unverified")

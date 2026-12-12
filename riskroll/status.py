@@ -1,6 +1,6 @@
 """Read-only inspection of Kubernetes Deployment controller observations."""
 
-from .inputs import InputError, array, decode, integer, mapping, read_json, word
+from .inputs import InputError, array, complete_list, decode, integer, mapping, read_json, word
 from .kube import Kubernetes, resource_name
 
 
@@ -9,18 +9,31 @@ def rollout_state(meta, paused, generation, observed, replicas, conditions):
         return "terminating"
     if observed != generation:
         return "unknown"
+    total = replicas["replicas"]
+    desired = replicas["desired"]
+    # Surge can raise total above desired. Compare subsets to the actual total.
+    if (
+        replicas["availableReplicas"] > replicas["readyReplicas"]
+        or replicas["readyReplicas"] > total
+        or replicas["updatedReplicas"] > total
+    ):
+        return "unknown"
+    if any(conditions.get(k) == "Unknown" for k in ("Available", "Progressing", "ReplicaFailure")):
+        return "unknown"
     if conditions.get("ReplicaFailure") == "True":
         return "degraded"
     if paused:
         return "paused"
     if conditions.get("Progressing") == "False":
         return "degraded"
-    if any(conditions.get(k) == "Unknown" for k in ("Available", "Progressing", "ReplicaFailure")):
+    if desired and not ({"Available", "Progressing"} & conditions.keys()):
         return "unknown"
-    desired = replicas["desired"]
-    if desired and not conditions:
-        return "unknown"
-    if all(n == desired for n in replicas.values()):
+    if all(
+        replicas[k] == desired
+        for k in ("replicas", "updatedReplicas", "readyReplicas", "availableReplicas")
+    ):
+        if replicas["unavailableReplicas"]:
+            return "unknown"
         if desired == 0:
             return "scaled_down"
         if conditions.get("Available") == "True":
@@ -50,7 +63,13 @@ def deployment_row(item, typed_list):
         "desired": integer(spec.get("replicas", 1), "spec.replicas"),
         **{
             k: integer(status.get(k, 0), "status." + k)
-            for k in ("replicas", "updatedReplicas", "readyReplicas", "availableReplicas")
+            for k in (
+                "replicas",
+                "updatedReplicas",
+                "readyReplicas",
+                "availableReplicas",
+                "unavailableReplicas",
+            )
         },
     }
     conditions = {}
@@ -135,7 +154,7 @@ def deployment_status(args):
     if kind == "Deployment":
         items = [obj]
     elif (obj.get("apiVersion"), kind) in (("apps/v1", "DeploymentList"), ("v1", "List")):
-        items = array(obj.get("items"), "items")
+        items = complete_list(obj)
     else:
         raise InputError("expected a Deployment, DeploymentList, or kubectl List")
     resources = {"deployments": []}

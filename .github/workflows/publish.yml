@@ -14,17 +14,12 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Check the tag matches __version__
-        run: |
-          tag="${GITHUB_REF_NAME#v}"
-          pkg=$(grep -Po '(?<=^__version__ = ")[^"]+' riskroll/__init__.py)
-          echo "tag=$tag package=$pkg"
-          test "$tag" = "$pkg" || { echo "::error::tag $tag != __version__ $pkg"; exit 1; }
-
       - run: pip install build twine
       - run: python -m unittest discover -s tests
       - run: python -m build
       - run: twine check --strict dist/*
+      - name: Verify the release wheel and tag before upload
+        run: python scripts/check_wheel.py dist/*.whl --tag "$GITHUB_REF_NAME"
       - uses: actions/upload-artifact@v4
         with:
           name: dist

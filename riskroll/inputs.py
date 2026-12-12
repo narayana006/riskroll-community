@@ -34,13 +34,32 @@ def integer(value, field, low=0):
     return value
 
 
+def complete_list(obj):
+    """A Kubernetes page cannot establish the state of a whole collection."""
+    meta = mapping(obj.get("metadata", {}), "list metadata")
+    if meta.get("continue", "") != "" or integer(
+        meta.get("remainingItemCount", 0), "remainingItemCount"
+    ):
+        raise InputError("incomplete Kubernetes list, provide all pages before evaluation")
+    return array(obj.get("items"), "items")
+
+
+def _unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise InputError("duplicate JSON object key")
+        result[key] = value
+    return result
+
+
 def _reject_constant(value):
     raise InputError(f"invalid JSON number {value}")
 
 
 def decode(text, source):
     try:
-        return json.loads(text, parse_constant=_reject_constant)
+        return json.loads(text, parse_constant=_reject_constant, object_pairs_hook=_unique_object)
     except (ValueError, RecursionError) as exc:
         raise InputError(f"{source}: {exc}") from exc
 

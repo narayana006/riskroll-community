@@ -19,8 +19,9 @@ from .kube import Kubernetes, resource_name
 from .status import deployment_row
 
 
-def read(api, resource):
-    return mapping(decode(api.command("get", resource, "-o", "json"), resource), resource)
+def read(api, resource, *, timeout=135):
+    raw = api.command("get", resource, "-o", "json", timeout=timeout)
+    return mapping(decode(raw, resource), resource)
 
 
 def patch_template(api, resource, meta, template, *, preview):
@@ -44,58 +45,91 @@ def patch_template(api, resource, meta, template, *, preview):
     return mapping(decode(response, "patch response"), "patch response")
 
 
+def reviewed_metadata(meta):
+    # Strip only server bookkeeping. Do not print labels or annotations.
+    ignored = {"generation", "resourceVersion", "managedFields", "creationTimestamp"}
+    return {k: v for k, v in meta.items() if k not in ignored}
+
+
 def check_replacement(obj, meta, expected_spec):
     actual = deployment(obj, meta["namespace"], meta["name"])
     if actual["uid"] != meta["uid"] or obj["spec"] != expected_spec:
         raise InputError("server returned a different Deployment or template")
+    if reviewed_metadata(actual) != reviewed_metadata(meta):
+        raise InputError("unexpected Deployment metadata change during template replacement")
     if actual["generation"] != meta["generation"] + 1:
         raise InputError("unexpected generation after template replacement")
 
 
+def remaining(deadline):
+    budget = deadline - time.monotonic()
+    if budget <= 0:
+        raise InputError("timed out waiting for the restored Deployment to become ready")
+    return budget
+
+
 def verify(api, resource, applied, result):
-    """Pin every observation to the expected Deployment, spec and new revision."""
+    """Verify the restored revision and template against the current replica goal."""
     deadline = time.monotonic() + 120
     base = applied["metadata"]
     old = result["from_revision"]
     expected = old + 1
     result["expected_revision"] = expected
     while True:
-        obj = read(api, resource)
+        obj = read(api, resource, timeout=remaining(deadline))
+        remaining(deadline)
         meta = deployment(obj, api.namespace, result["deployment"])
         number = revision(meta)
-        # The controller can increment generation once for the revision annotation.
         if (
             meta["uid"] != base["uid"]
-            or obj["spec"] != applied["spec"]
+            or obj["spec"].get("template") != applied["spec"]["template"]
             or number not in (old, expected)
-            or meta["generation"] not in (base["generation"], base["generation"] + 1)
         ):
             result["rollout"] = "superseded"
-            raise InputError("Deployment changed while verifying rollback")
+            raise InputError("another rollout replaced the reviewed Deployment or template")
+        # Scaling keeps the same rollout. Other spec edits require operator review.
+        desired = obj["spec"].get("replicas", 1)
+        scaled = desired != applied["spec"].get("replicas", 1)
+        comparable = {**applied["spec"], "replicas": desired}
+        if (
+            comparable != {**obj["spec"], "replicas": desired}
+            or meta["generation"] < base["generation"]
+            or (not scaled and meta["generation"] > base["generation"] + 1)
+        ):
+            result["rollout"] = "drift"
+            raise InputError("Deployment changed beyond the expected revision or scale update")
         row = deployment_row(obj, False)
-        result["observed_state"] = row["state"]
+        result.update(observed_state=row["state"], desired_replicas=desired, scaled=scaled)
         if number == expected and row["observed_generation"] == meta["generation"]:
             if row["state"] == "ready":
+                remaining(deadline)
                 result.update(rollout="complete", verified_revision=number)
                 return
             if row["state"] == "degraded":
                 result["rollout"] = "degraded"
                 raise InputError("restored Deployment is degraded")
-        if time.monotonic() >= deadline:
-            raise InputError("timed out waiting for the restored Deployment to become ready")
-        time.sleep(1)
+        time.sleep(min(1, remaining(deadline)))
 
 
 def perform(api, args, result):
     name = resource_name(args.deployment, "deployment name")
     if (args.execute and not args.confirm) or (not args.execute and args.confirm is not None):
         raise InputError("execution requires both --execute and --confirm PREVIEW_ID")
+    if args.allow_healthy and not args.execute:
+        raise InputError("--allow-healthy is only used with --execute")
     requested = args.to_revision
     if requested is not None:
         integer(requested, "--to-revision", 1)
     resource = "deployment/" + name
     obj = read(api, resource)
     meta = deployment(obj, api.namespace, name)
+    row = deployment_row(obj, False)
+    health = {k: row[k] for k in ("state", "replicas", "conditions")}
+    result["source_health"] = health
+    if row["state"] not in ("ready", "degraded", "progressing"):
+        raise InputError(
+            "missing, stale or inconsistent Deployment health, review a fresh observation"
+        )
     current = pod_template(obj)
     history, source, target = resolve_history(
         read(api, "replicasets.apps"), meta, current, requested
@@ -116,6 +150,8 @@ def perform(api, args, result):
     plan = fingerprint(
         {
             "source": result["source"],
+            "health": health,
+            "metadata": reviewed_metadata(meta),
             "uid": meta["uid"],
             "name": name,
             "generation": meta["generation"],
@@ -132,6 +168,9 @@ def perform(api, args, result):
         result.update(phase="unchanged", rollout="skipped", next_step="template already matches")
         return
 
+    healthy = row["state"] == "ready"
+    if args.execute and healthy and not args.allow_healthy:
+        raise InputError("Deployment is ready, elective rollback requires --allow-healthy")
     result["phase"] = "validate"
     preview = patch_template(api, resource, meta, desired, preview=True)
     expected_spec = {**obj["spec"], "template": desired}
@@ -140,7 +179,8 @@ def perform(api, args, result):
         result.update(
             phase="previewed",
             preview_id=plan,
-            next_step=f"review the target, then repeat with --execute --confirm {plan}",
+            next_step=f"review source health and target, then repeat with --execute --confirm {plan}"
+            + (" --allow-healthy" if healthy else ""),
         )
         return
 

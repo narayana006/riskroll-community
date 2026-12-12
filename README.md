@@ -2,10 +2,10 @@
 
 [![PyPI](https://img.shields.io/pypi/v/riskroll)](https://pypi.org/project/riskroll/)
 [![Python](https://img.shields.io/pypi/pyversions/riskroll)](https://pypi.org/project/riskroll/)
-[![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue)](LICENSE)
+[![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue)](https://github.com/narayana006/riskroll-community/blob/main/LICENSE)
 [![Website](https://img.shields.io/badge/website-riskroll--site.vercel.app-34d399)](https://riskroll-site.vercel.app)
 
-[![RiskRoll Community in 60 seconds: find what's broken, preview a rollback, roll back safely, and gate CI](docs/demo.gif)](https://riskroll-site.vercel.app/#community)
+[![RiskRoll Community in 60 seconds: find what's broken, preview a rollback, roll back safely, and gate CI](https://raw.githubusercontent.com/narayana006/riskroll-community/main/docs/demo.gif)](https://riskroll-site.vercel.app/#community)
 
 [Watch the narrated overview](https://riskroll-site.vercel.app/#community) · The video shows 0.1.0. Use the 0.2.0 commands below for rollback.
 
@@ -54,7 +54,7 @@ Each Deployment gets one state:
 
 ### Use it as a CI gate
 
-To check one release, name the Deployment you expect. Repeat `--expect` for additional workloads.
+To check one Deployment, supply its namespace and name. This checks readiness in the supplied observation. It cannot prove the snapshot is recent or identify a specific release. Repeat `--expect` for additional workloads.
 
 ```bash
 riskroll status --kubeconfig ~/.kube/config --context my-context --namespace my-app --expect my-app/web
@@ -67,7 +67,7 @@ riskroll status --kubeconfig ~/.kube/config --context my-context --namespace my-
 | `--require-ready` | At least one Deployment exists and every Deployment is ready. |
 | `--fail-on-unhealthy` | At least one Deployment exists and none is degraded or unknown. Progressing, paused, terminating and scaled-down states can pass. |
 
-All selected gates must pass. In 0.2.0, **empty and Pod-only reports fail every gate**. Pod diagnostics alone do not decide Deployment readiness. The check reads one snapshot. It does not wait for an ongoing release.
+All selected gates must pass. In 0.2.0, **empty and Pod-only reports fail every gate**. Pod diagnostics alone do not decide Deployment readiness. A nonempty continuation token, a positive remaining item count or duplicate JSON keys invalidate the input. Conflicting replica observations cannot establish readiness. The check reads one snapshot. It does not wait for an ongoing release.
 
 Exit code `0` means success, `1` means a failed gate and `2` means an input or operational error. A failed gate still prints the report with `gate.failures`.
 
@@ -84,21 +84,21 @@ riskroll status --file snapshot.json --include-pods
 
 **Preview → review → confirm → verify**
 
-1. Preview the previous retained revision. Add `--to-revision N` to choose one explicitly. The command reads only ReplicaSets controlled by this Deployment when resolving history and validates a conditional patch through a server dry run.
+1. Preview the previous retained revision. Add `--to-revision N` to choose one explicitly. RiskRoll lists ReplicaSets in the namespace and selects those controlled by the Deployment UID. It validates the proposed template with a server dry run and rejects unexpected metadata changes.
 
 ```bash
 riskroll rollback web --kubeconfig ~/.kube/config --context my-context --namespace my-app
 ```
 
-2. Check `from_revision`, `to_revision`, `changed_fields` and the current and target images and template hashes. Raw environment values are omitted. A matching template returns `rollout: skipped` and `changed: false` without patching. Paused, terminating and zero-replica Deployments are refused.
+2. Review `source_health` for current conditions and replica counts. Missing, stale or contradictory health evidence stops the rollback. Check `from_revision`, `to_revision`, `changed_fields` and the current and target images and template hashes. Raw environment values are omitted. A matching template returns `rollout: skipped` and `changed: false` without patching. Paused, terminating and zero-replica Deployments are refused.
 
-3. To apply, repeat the same command with both flags below. Replace `PREVIEW_ID` with the returned `preview_id`. Keep any original `--to-revision` option. **A bare `--execute` no longer works.** Long options must be spelled out.
+3. To apply, repeat the same command with both flags below. Replace `PREVIEW_ID` with the returned `preview_id`. Keep any original `--to-revision` option. **Health changes invalidate the old preview.** If a fresh preview shows `ready`, add `--allow-healthy` to the execution command only when you deliberately want to undo a healthy release. It cannot override stale evidence or a mismatched preview. Spell out all long options.
 
 ```bash
 riskroll rollback web --kubeconfig ~/.kube/config --context my-context --namespace my-app --execute --confirm PREVIEW_ID
 ```
 
-4. RiskRoll rechecks the plan and tests the UID, generation and resource version in the write itself. It polls for up to two minutes for the restored template, the expected new revision, controller observation and ready replicas. Restoring revision 1 from revision 2 normally produces revision 3. Check application health separately.
+4. RiskRoll rechecks the plan and tests the UID, generation and resource version in the write itself. It polls for up to two minutes for the restored template, the expected new revision, controller observation and ready replicas. Restoring revision 1 from revision 2 normally produces revision 3. If an autoscaler changes the replica count during verification, RiskRoll checks the new target and reports `scaled` and `desired_replicas`. Check application health separately.
 
 ### If execution stops
 
@@ -109,6 +109,7 @@ Rollback reports use JSON schema version 2. Capture stdout even on exit 2. Argum
 | `write: not_attempted` | No persistent write was attempted. Resolve the error and preview again. |
 | `write: unknown` or `changed: null` | Inspect the live Deployment and history before any retry. The change may have taken effect. |
 | `write: acknowledged`, `rollout: unverified` or `degraded` | Check the reported phase and the live rollout. Never blindly repeat an undo. |
+| `rollout: drift` | A separate configuration change prevents verification. Inspect the current Deployment. |
 | `rollout: superseded` | A competing change was observed. Review the new deployment with its owner. |
 
 Only the Pod template is restored. Database migrations, external configuration and release side effects require separate recovery steps. A preview ID identifies the reviewed plan. Kubernetes permissions still govern access.
@@ -146,17 +147,17 @@ RiskRoll grew out of research on evidence-based automation in incident response:
 python3 -m unittest discover -s tests
 ```
 
-For an optional integration test, start Docker and install kind and kubectl. The script creates a disposable cluster with a separate kubeconfig, tests a rollback and an overlapping deployment, and deletes that cluster. Run from the repo root.
+For an optional integration test, start Docker and install kind and kubectl. The script creates a disposable cluster with a separate kubeconfig, tests rollback, concurrent scaling and an overlapping deployment, and deletes that cluster. Run from the repo root.
 
 ```bash
 docker pull nginx:stable-alpine
 python3 scripts/kind_smoke.py
 ```
 
-Bug reports and pull requests are welcome. See [SECURITY.md](SECURITY.md) for reporting vulnerabilities.
+Bug reports and pull requests are welcome. See [SECURITY.md](https://github.com/narayana006/riskroll-community/blob/main/SECURITY.md) for reporting vulnerabilities.
 
 ## Licence
 
-RiskRoll Community is free software under the [GNU Affero General Public License v3.0](LICENSE) (AGPL-3.0-only). For use that does not fit the AGPL, such as inside a closed-source product, a commercial licence is available. See [NOTICE](NOTICE).
+RiskRoll Community is free software under the [GNU Affero General Public License v3.0](https://github.com/narayana006/riskroll-community/blob/main/LICENSE) (AGPL-3.0-only). For use that does not fit the AGPL, such as inside a closed-source product, a commercial licence is available. See [NOTICE](https://github.com/narayana006/riskroll-community/blob/main/NOTICE).
 
 Copyright 2026 Narayana R. Vemburaj.

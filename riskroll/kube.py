@@ -28,10 +28,14 @@ class Kubernetes:
         self.namespace = namespace
         self.context = context
 
-    def command(self, *args):
+    def command(self, *args, timeout=135):
         try:
             result = subprocess.run(
-                [*self.prefix, *args], capture_output=True, text=True, timeout=135
+                [*self.prefix, *args],
+                capture_output=True,
+                encoding="utf-8",
+                errors="strict",
+                timeout=timeout,
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise InputError(f"Kubernetes request could not complete: {exc}") from exc

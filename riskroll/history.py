@@ -4,7 +4,7 @@ import hashlib
 import json
 from copy import deepcopy
 
-from .inputs import InputError, array, integer, mapping, word
+from .inputs import InputError, array, complete_list, integer, mapping, word
 from .kube import resource_name
 
 REVISION = "deployment.kubernetes.io/revision"
@@ -95,7 +95,7 @@ def resolve_history(listing, meta, current, requested):
     ):
         raise InputError("expected a ReplicaSet list")
     history = {}
-    for item in array(listing.get("items"), "ReplicaSets"):
+    for item in complete_list(listing):
         rs = mapping(item, "ReplicaSet")
         info = mapping(rs.get("metadata"), "ReplicaSet metadata")
         owners = array(info.get("ownerReferences", []), "ownerReferences")

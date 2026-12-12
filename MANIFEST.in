@@ -1,2 +1,3 @@
 include examples/deployments-and-pods.json
 include scripts/kind_smoke.py
+include scripts/check_wheel.py

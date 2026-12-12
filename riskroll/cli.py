@@ -67,6 +67,11 @@ def parser():
         "--execute", action="store_true", help="apply the rollback (otherwise preview only)"
     )
     rollback.add_argument(
+        "--allow-healthy",
+        action="store_true",
+        help="explicitly permit an elective rollback of a reviewed ready Deployment",
+    )
+    rollback.add_argument(
         "--confirm",
         metavar="PREVIEW_ID",
         help="required with --execute, use the ID returned by preview",
