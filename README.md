@@ -5,7 +5,9 @@
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue)](LICENSE)
 [![Website](https://img.shields.io/badge/website-riskroll--site.vercel.app-34d399)](https://riskroll-site.vercel.app)
 
-![RiskRoll Community in 40 seconds: find what's broken, preview a rollback, roll back safely, and gate CI](docs/demo.gif)
+[![RiskRoll Community in 60 seconds: find what's broken, preview a rollback, roll back safely, and gate CI](docs/demo.gif)](https://riskroll-site.vercel.app/#community)
+
+▶ [Watch the narrated video with sound](https://riskroll-site.vercel.app/#community)
 
 **See which Kubernetes Deployments are unhealthy and why, and roll one back safely, from one small command-line tool.**
 
