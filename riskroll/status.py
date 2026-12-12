@@ -1,0 +1,152 @@
+"""Read-only inspection of Kubernetes Deployment controller observations."""
+
+from .inputs import InputError, array, decode, integer, mapping, read_json, word
+from .kube import Kubernetes, resource_name
+
+
+def rollout_state(meta, paused, generation, observed, replicas, conditions):
+    if meta.get("deletionTimestamp"):
+        return "terminating"
+    if observed != generation:
+        return "unknown"
+    if conditions.get("ReplicaFailure") == "True":
+        return "degraded"
+    if paused:
+        return "paused"
+    if conditions.get("Progressing") == "False":
+        return "degraded"
+    if any(conditions.get(k) == "Unknown" for k in ("Available", "Progressing", "ReplicaFailure")):
+        return "unknown"
+    desired = replicas["desired"]
+    if all(n == desired for n in replicas.values()):
+        if desired == 0:
+            return "scaled_down"
+        if conditions.get("Available") == "True":
+            return "ready"
+        return "unknown"
+    return "progressing"
+
+
+def deployment_row(item, typed_list):
+    item = mapping(item, "deployment")
+    if (
+        item.get("kind", "Deployment" if typed_list else None) != "Deployment"
+        or item.get("apiVersion", "apps/v1" if typed_list else None) != "apps/v1"
+    ):
+        raise InputError("expected an apps/v1 Deployment")
+    meta = mapping(item.get("metadata"), "metadata")
+    spec = mapping(item.get("spec"), "spec")
+    status = mapping(item.get("status", {}), "status")
+    generation = integer(meta.get("generation"), "metadata.generation", 1)
+    observed = status.get("observedGeneration")
+    if observed is not None:
+        observed = integer(observed, "status.observedGeneration")
+    paused = spec.get("paused", False)
+    if not isinstance(paused, bool):
+        raise InputError("spec.paused must be a boolean")
+    replicas = {
+        "desired": integer(spec.get("replicas", 1), "spec.replicas"),
+        **{
+            k: integer(status.get(k, 0), "status." + k)
+            for k in ("replicas", "updatedReplicas", "readyReplicas", "availableReplicas")
+        },
+    }
+    conditions = {}
+    evidence = []
+    for raw in array(status.get("conditions", []), "status.conditions"):
+        c = mapping(raw, "condition")
+        kind = word(c.get("type"), "condition.type")
+        value = c.get("status")
+        if kind in conditions or value not in ("True", "False", "Unknown"):
+            raise InputError("duplicate condition or invalid condition status")
+        conditions[kind] = value
+        evidence.append({"type": kind, "status": value, "reason": c.get("reason")})
+    return {
+        "namespace": resource_name(meta.get("namespace"), "namespace"),
+        "name": resource_name(meta.get("name"), "deployment name"),
+        "generation": generation,
+        "observed_generation": observed,
+        "state": rollout_state(meta, paused, generation, observed, replicas, conditions),
+        "replicas": replicas,
+        "conditions": sorted(evidence, key=lambda c: c["type"]),
+    }
+
+
+def pod_row(item):
+    if item.get("apiVersion") != "v1":
+        raise InputError("expected a v1 Pod")
+    meta = mapping(item.get("metadata"), "Pod.metadata")
+    status = mapping(item.get("status", {}), "Pod.status")
+    conditions = []
+    for raw in array(status.get("conditions", []), "Pod conditions"):
+        c = mapping(raw, "Pod condition")
+        conditions.append(
+            {"type": c.get("type"), "status": c.get("status"), "reason": c.get("reason")}
+        )
+    containers = []
+    for key, group in (("initContainerStatuses", "init"), ("containerStatuses", "app")):
+        for raw in array(status.get(key, []), key):
+            container = mapping(raw, "container status")
+            state = mapping(container.get("state", {}), "container state")
+            if len(state) > 1:
+                raise InputError("container reports multiple current states")
+            current = next(iter(state), None)
+            details = mapping(state[current], "container state details") if current else {}
+            containers.append(
+                {
+                    "group": group,
+                    "name": word(container.get("name"), "container name"),
+                    "state": current,
+                    "reason": details.get("reason"),
+                    "exit_code": details.get("exitCode"),
+                    "ready": container.get("ready"),
+                    "restarts": container.get("restartCount"),
+                }
+            )
+    return {
+        "namespace": resource_name(meta.get("namespace"), "namespace"),
+        "name": resource_name(meta.get("name"), "pod name"),
+        "phase": status.get("phase"),
+        "reason": status.get("reason"),
+        "conditions": conditions,
+        "containers": containers,
+    }
+
+
+def deployment_status(args):
+    if args.file is not None:
+        if args.context is not None or args.namespace is not None:
+            raise InputError("--context and --namespace apply only to live cluster reads")
+        raw = read_json(args.file)
+        source = {"type": "snapshot"}
+    else:
+        if not args.context or not args.namespace:
+            raise InputError("live status requires --kubeconfig, --context and --namespace")
+        api = Kubernetes(args.kubeconfig, args.context, args.namespace)
+        resources = "deployments.apps,pods" if args.include_pods else "deployments.apps"
+        raw = decode(api.command("get", resources, "-o", "json"), "kubectl output")
+        source = {"type": "cluster", "context": args.context, "namespace": args.namespace}
+    obj = mapping(raw, "Kubernetes response")
+    kind = obj.get("kind")
+    if args.include_pods and kind != "List":
+        raise InputError("--include-pods requires a combined kubectl List of Deployments and Pods")
+    if kind == "Deployment":
+        items = [obj]
+    elif (obj.get("apiVersion"), kind) in (("apps/v1", "DeploymentList"), ("v1", "List")):
+        items = array(obj.get("items"), "items")
+    else:
+        raise InputError("expected a Deployment, DeploymentList, or kubectl List")
+    resources = {"deployments": []}
+    if args.include_pods:
+        resources["pods"] = []
+    for raw_item in items:
+        item = mapping(raw_item, "Kubernetes object")
+        if args.include_pods and kind == "List" and item.get("kind") == "Pod":
+            resources["pods"].append(pod_row(item))
+        else:
+            resources["deployments"].append(deployment_row(item, kind == "DeploymentList"))
+    for rows in resources.values():
+        if args.file is None and any(row["namespace"] != args.namespace for row in rows):
+            raise InputError("Kubernetes returned an object outside the requested namespace")
+        rows.sort(key=lambda r: (r["namespace"], r["name"]))
+    return {"source": source, **resources}

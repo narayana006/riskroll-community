@@ -1,0 +1,46 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "riskroll"
+version = "0.1.0"
+description = "Kubernetes Deployment health checks and safe manual rollback, with no dependencies"
+readme = "README.md"
+license = "AGPL-3.0-only"
+license-files = ["LICENSE", "NOTICE"]
+requires-python = ">=3.11"
+dependencies = []
+authors = [{ name = "Narayana R. Vemburaj" }]
+keywords = ["kubernetes", "rollback", "deployment", "sre", "devops", "kubectl", "health-check"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Intended Audience :: System Administrators",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: System :: Systems Administration",
+    "Topic :: System :: Monitoring",
+]
+
+[project.urls]
+Homepage = "https://github.com/narayana006/riskroll-community"
+Source = "https://github.com/narayana006/riskroll-community"
+Issues = "https://github.com/narayana006/riskroll-community/issues"
+
+[project.scripts]
+riskroll = "riskroll.cli:main"
+
+[tool.setuptools]
+packages = ["riskroll"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I"]
