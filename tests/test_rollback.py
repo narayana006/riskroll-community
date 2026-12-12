@@ -2,111 +2,262 @@ import contextlib
 import io
 import json
 import subprocess
-import tempfile
 import unittest
+from copy import deepcopy
 from pathlib import Path
 from unittest.mock import patch
 
 from riskroll.cli import main
+from riskroll.history import REVISION
 
-BASE = ["--kubeconfig", "config", "--context", "test", "--namespace", "shop"]
-PREFIX = [
-    "kubectl",
-    "--kubeconfig",
-    "config",
-    "--context",
-    "test",
-    "--namespace",
-    "shop",
-    "--request-timeout=15s",
-]
-HISTORY = "deployment.apps/web\nREVISION  CHANGE-CAUSE\n1         <none>\n2         <none>\n"
+BASE = ["rollback", "web", "--kubeconfig", "config", "--context", "test", "--namespace", "shop"]
 
 
-def ok(stdout=""):
-    return subprocess.CompletedProcess([], 0, stdout, "")
+def template(version):
+    return {
+        "metadata": {"labels": {"app": "web"}},
+        "spec": {
+            "containers": [
+                {
+                    "name": "app",
+                    "image": f"web:{version}",
+                    "env": [{"name": "EXAMPLE", "value": f"private-value-{version}"}],
+                }
+            ]
+        },
+    }
+
+
+def deployment(version=2, number=2, generation=2):
+    return {
+        "kind": "Deployment",
+        "apiVersion": "apps/v1",
+        "metadata": {
+            "namespace": "shop",
+            "name": "web",
+            "uid": "web-id",
+            "annotations": {REVISION: str(number)},
+            "resourceVersion": str(100 + generation),
+            "generation": generation,
+        },
+        "spec": {"replicas": 1, "template": template(version)},
+        "status": {
+            "observedGeneration": generation,
+            "replicas": 1,
+            "readyReplicas": 1,
+            "availableReplicas": 1,
+            "updatedReplicas": 1,
+            "conditions": [{"type": "Available", "status": "True"}],
+        },
+    }
+
+
+def replicas():
+    items = []
+    for n in (2, 1):
+        obj = deployment(n, n)
+        obj["kind"] = "ReplicaSet"
+        obj["metadata"].update(
+            name=f"web-{n}",
+            uid=f"rs-{n}",
+            ownerReferences=[
+                {"kind": "Deployment", "uid": "web-id", "name": "web", "controller": True}
+            ],
+        )
+        obj["spec"]["template"]["metadata"]["labels"]["pod-template-hash"] = str(n)
+        items.append(obj)
+    return {"kind": "List", "apiVersion": "v1", "items": items}
+
+
+def replacement():
+    return deployment(1, 2, 3)
 
 
 class RollbackTests(unittest.TestCase):
-    def command(self, *args, expected=0):
+    def invoke(self, responses, *options, expected=0, base=BASE):
+        replies = iter(responses)
+        self.calls = []
+        self.patches = []
+
+        def fake(cmd, **kwargs):
+            self.assertEqual(
+                cmd[:8],
+                [
+                    "kubectl",
+                    "--kubeconfig",
+                    "config",
+                    "--context",
+                    "test",
+                    "--namespace",
+                    "shop",
+                    "--request-timeout=15s",
+                ],
+            )
+            self.calls.append(cmd[8:])
+            if cmd[8] == "patch":
+                path = Path(cmd[cmd.index("--patch-file") + 1])
+                self.patches.append(json.loads(path.read_text(encoding="utf8")))
+                self.assertNotIn("private-value", str(cmd))
+            reply = next(replies)
+            if isinstance(reply, BaseException):
+                raise reply
+            if isinstance(reply, str):
+                return subprocess.CompletedProcess(cmd, 1, "", reply)
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(reply), "")
+
         out, err = io.StringIO(), io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = main(list(args))
-        self.assertEqual(code, expected, err.getvalue())
-        return json.loads(out.getvalue()) if code == 0 else err.getvalue()
+        with (
+            patch("subprocess.run", side_effect=fake),
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(err),
+        ):
+            try:
+                code = main([*base, *options])
+            except SystemExit as exc:
+                code = exc.code
+        self.assertEqual(code, expected, (out.getvalue(), err.getvalue()))
+        self.assertNotIn("private-value", out.getvalue() + err.getvalue())
+        if not out.getvalue():
+            self.assertIn("unrecognized arguments", err.getvalue())
+            return None
+        result = json.loads(out.getvalue())
+        self.assertEqual(result["schema_version"], 2)
+        return result
 
-    def test_preview_is_default_and_uses_server_dry_run(self):
-        with patch("subprocess.run", side_effect=[ok(HISTORY), ok("{}")]) as run:
-            result = self.command("rollback", "web", *BASE)
-        self.assertEqual(result["mode"], "preview")
-        self.assertFalse(result["changed"])
-        self.assertEqual(result["to_revision"], "previous")
-        calls = [c.args[0] for c in run.call_args_list]
-        self.assertEqual(calls[0], [*PREFIX, "rollout", "history", "deployment/web"])
-        self.assertEqual(
-            calls[1],
-            [*PREFIX, "rollout", "undo", "deployment/web", "--dry-run=server", "-o", "json"],
+    def execution(self):
+        result = self.invoke([deployment(), replicas(), replacement()])
+        return ["--execute", "--confirm", result["preview_id"]]
+
+    def test_rejects_partial_and_unconfirmed_execution(self):
+        for flag in ("--execute", "--confirm"):
+            for size in range(3, len(flag)):
+                with self.subTest(flag=flag[:size]):
+                    self.invoke([], flag[:size], expected=2)
+                    self.assertEqual(self.calls, [])
+        for args in (["--execute"], ["--confirm", "id"], ["--to-revision", "0"]):
+            self.assertEqual(self.invoke([], *args, expected=2)["write"], "not_attempted")
+            self.assertFalse(self.calls)
+        self.assertIn("requires", self.invoke([], expected=2, base=BASE[:-2])["error"])
+        self.assertIn(
+            "invalid",
+            self.invoke([], expected=2, base=["rollback", "Bad_Name", *BASE[2:]])["error"],
         )
 
-    def test_execute_applies_and_waits_for_rollout(self):
-        responses = [ok(HISTORY), ok("deployment.apps/web rolled back"), ok("done")]
-        with patch("subprocess.run", side_effect=responses) as run:
-            result = self.command("rollback", "web", *BASE, "--to-revision", "1", "--execute")
-        self.assertEqual(result["mode"], "execute")
-        self.assertTrue(result["changed"])
+    def test_preview_by_default_and_explicit_revision(self):
+        result = self.invoke([deployment(), replicas(), replacement()], "--to-revision", "1")
         self.assertEqual(result["to_revision"], 1)
-        calls = [c.args[0] for c in run.call_args_list]
+        self.assertEqual(result["current"]["images"], {"app": "web:2"})
+        self.assertEqual(result["target"]["images"], {"app": "web:1"})
+        self.assertIn("spec.containers[app].env", result["changed_fields"])
+        self.assertEqual(result["phase"], "previewed")
+        self.assertFalse(result["changed"])
+        self.assertEqual(len(self.patches), 1)
+        self.assertIn("--dry-run=server", self.calls[-1])
         self.assertEqual(
-            calls[1], [*PREFIX, "rollout", "undo", "deployment/web", "--to-revision=1"]
+            self.patches[0][-1], {"op": "replace", "path": "/spec/template", "value": template(1)}
         )
+
+    def test_conditional_write_and_controller_revision(self):
+        flags = self.execution()
+        fresh = deployment()
+        fresh["metadata"]["resourceVersion"] = "456"
+        with patch("riskroll.rollback.time.sleep"):
+            result = self.invoke(
+                [
+                    fresh,
+                    replicas(),
+                    replacement(),
+                    replacement(),
+                    replacement(),
+                    deployment(1, 3, 4),
+                ],
+                *flags,
+            )
+        self.assertEqual(result["verified_revision"], 3)
+        self.assertEqual(result["write"], "acknowledged")
+        self.assertTrue(result["changed"])
+        self.assertEqual(len(self.patches), 2)
+        self.assertEqual(self.patches[0], self.patches[1])
+        self.assertNotIn("--dry-run=server", self.calls[3])
         self.assertEqual(
-            calls[2][len(PREFIX) : len(PREFIX) + 3], ["rollout", "status", "deployment/web"]
+            self.patches[1][:-1],
+            [
+                {"op": "test", "path": "/metadata/uid", "value": "web-id"},
+                {"op": "test", "path": "/metadata/generation", "value": 2},
+                {"op": "test", "path": "/metadata/resourceVersion", "value": "456"},
+            ],
         )
 
-    def test_rejects_bad_input_without_calling_kubectl(self):
-        with patch("subprocess.run", side_effect=AssertionError):
-            self.assertIn(
-                "requires", self.command("rollback", "web", "--kubeconfig", "c", expected=2)
+    def test_noop_has_no_write(self):
+        result = self.invoke([deployment(), replicas()], "--to-revision", "2")
+        self.assertEqual(result["rollout"], "skipped")
+        self.assertFalse(result["changed"])
+        self.assertFalse(self.patches)
+
+    def test_stale_source_or_target_rejected(self):
+        flags = self.execution()
+        changed = replicas()
+        changed["items"][1]["spec"]["template"] = template(7)
+        for src, history in [(deployment(generation=5), replicas()), (deployment(), changed)]:
+            result = self.invoke([src, history], *flags, expected=2)
+            self.assertIn("stale", result["error"])
+            self.assertFalse(self.patches)
+
+    def test_foreign_missing_duplicate_and_inconsistent_history(self):
+        foreign = replicas()
+        foreign["items"][1]["metadata"]["ownerReferences"][0]["uid"] = "other"
+        duplicate = replicas()
+        duplicate["items"].append(deepcopy(duplicate["items"][0]))
+        for listing in (foreign, duplicate, {}, {"kind": "List", "apiVersion": "v1", "items": []}):
+            result = self.invoke([deployment(), listing], expected=2)
+            self.assertFalse(self.patches)
+            self.assertEqual(result["write"], "not_attempted")
+        self.invoke([deployment(8), replicas()], expected=2)
+
+    def test_bad_or_mutated_dry_run_blocks_apply(self):
+        flags = self.execution()
+        wrong = replacement()
+        wrong["metadata"]["uid"] = "other"
+        for reply in ({}, wrong, deployment(7, 2, 3), "denied"):
+            report = self.invoke([deployment(), replicas(), reply], *flags, expected=2)
+            self.assertEqual(report["write"], "not_attempted")
+            self.assertEqual(len(self.patches), 1)
+
+    def test_failure_before_during_and_after_write(self):
+        flags = self.execution()
+        response = [deployment(), replicas(), replacement()]
+        pre = self.invoke(["Forbidden"], *flags, expected=2)
+        self.assertIn("Forbidden", pre["error"])
+        self.assertEqual(pre["write"], "not_attempted")
+        for failure in (subprocess.TimeoutExpired("kubectl", 135), "conflict", KeyboardInterrupt()):
+            mid = self.invoke([*response, failure], *flags, expected=2)
+            self.assertIsNone(mid["changed"])
+            self.assertEqual(mid["write"], "unknown")
+            self.assertEqual(len(self.patches), 2)
+        post = self.invoke([*response, replacement(), "timeout"], *flags, expected=2)
+        self.assertEqual(post["write"], "acknowledged")
+        self.assertTrue(post["changed"])
+        self.assertEqual(post["rollout"], "unverified")
+        self.assertIn("inspect", post["next_step"])
+
+    def test_superseded_even_if_new_rollout_is_ready(self):
+        flags = self.execution()
+        for newer in [deployment(3, 3, 4), deployment(1, 4, 4), deployment(1, 3, 8)]:
+            result = self.invoke(
+                [deployment(), replicas(), replacement(), replacement(), newer], *flags, expected=2
             )
-            self.assertIn("invalid", self.command("rollback", "Bad_Name", *BASE, expected=2))
-            self.assertIn(
-                "to-revision",
-                self.command("rollback", "web", *BASE, "--to-revision", "0", expected=2),
+            self.assertEqual(result["rollout"], "superseded")
+            self.assertNotIn("verified_revision", result)
+            self.assertEqual(len(self.patches), 2)
+
+    def test_stale_status_cannot_verify(self):
+        flags = self.execution()
+        stale = deployment(1, 3, 4)
+        stale["status"]["observedGeneration"] = 2
+        with patch("riskroll.rollback.time.monotonic", side_effect=[0, 121]):
+            report = self.invoke(
+                [deployment(), replicas(), replacement(), replacement(), stale], *flags, expected=2
             )
-
-    def test_kubectl_failure_is_reported(self):
-        failure = subprocess.CompletedProcess([], 1, "", "Forbidden")
-        with patch("subprocess.run", return_value=failure):
-            self.assertIn("Forbidden", self.command("rollback", "web", *BASE, expected=2))
-
-
-class FailOnUnhealthyTests(unittest.TestCase):
-    def test_exit_code_reflects_health(self):
-        healthy = {
-            "apiVersion": "apps/v1",
-            "kind": "Deployment",
-            "metadata": {"name": "web", "namespace": "shop", "generation": 1},
-            "spec": {"replicas": 1},
-            "status": {
-                "observedGeneration": 1,
-                "replicas": 1,
-                "updatedReplicas": 1,
-                "readyReplicas": 1,
-                "availableReplicas": 1,
-                "conditions": [{"type": "Available", "status": "True"}],
-            },
-        }
-        broken = json.loads(json.dumps(healthy))
-        broken["status"]["conditions"].append(
-            {"type": "Progressing", "status": "False", "reason": "ProgressDeadlineExceeded"}
-        )
-        for obj, code in ((healthy, 0), (broken, 1)):
-            with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(io.StringIO()):
-                path = Path(folder) / "d.json"
-                path.write_text(json.dumps(obj), encoding="utf-8")
-                self.assertEqual(main(["status", "--file", str(path), "--fail-on-unhealthy"]), code)
-                self.assertEqual(main(["status", "--file", str(path)]), 0)
-
-
-if __name__ == "__main__":
-    unittest.main()
+        self.assertIn("timed out", report["error"])
+        self.assertEqual(report["rollout"], "unverified")
+        self.assertTrue(report["changed"])

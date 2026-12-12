@@ -7,32 +7,30 @@
 
 [![RiskRoll Community in 60 seconds: find what's broken, preview a rollback, roll back safely, and gate CI](docs/demo.gif)](https://riskroll-site.vercel.app/#community)
 
-▶ [Watch the narrated video with sound](https://riskroll-site.vercel.app/#community)
+[Watch the narrated overview](https://riskroll-site.vercel.app/#community) · The video shows 0.1.0. Use the 0.2.0 commands below for rollback.
 
 **See which Kubernetes Deployments are unhealthy and why, and roll one back safely, from one small command-line tool.**
 
-RiskRoll Community reads your Deployments and Pods and reports plainly what is wrong: missed progress deadlines, crash loops, image-pull errors and Pods that cannot be scheduled. When you need to undo a release, `riskroll rollback` shows you what will happen first and changes nothing until you add `--execute`.
+RiskRoll Community reads your Deployments and Pods and reports plainly what is wrong: missed progress deadlines, crash loops, image-pull errors and Pods that cannot be scheduled. When you need to undo a release, `riskroll rollback` shows you what will happen first and requires both `--execute` and the preview ID to make a change.
 
 - Python 3.11 or later, **no third-party dependencies**
 - Uses your existing `kubectl`, kubeconfig and permissions
 - **Read-only by default.** Nothing in the cluster changes unless you ask
 - JSON output that works in scripts and CI pipelines
 
-## Install
+## Install and try it without a cluster
+
+This checkout contains **0.2.0**. From the repository root, install it in a Python 3.11+ virtual environment. Check the version before using the new flags.
 
 ```bash
-pip install riskroll
-```
-
-## Try it without a cluster
-
-The repository includes a saved snapshot of one broken Deployment and its Pod.
-
-```bash
+python -m pip install .
+riskroll --version
 riskroll status --file examples/deployments-and-pods.json --include-pods
 ```
 
-RiskRoll reports the Deployment `web` as `degraded` (reason `ProgressDeadlineExceeded`) and its Pod as stuck in `CrashLoopBackOff` after 7 restarts.
+For the latest published release, use `python -m pip install riskroll`. If you only installed the package, [download the sample snapshot](https://raw.githubusercontent.com/narayana006/riskroll-community/a67a95ac1312498419dafe4d3c4f9b2c80a09a27/examples/deployments-and-pods.json) and use its local path with `--file`.
+
+**Why is the Pod Running while the rollout has failed?** The sample Deployment has one available replica out of two and exceeded its progress deadline. Its Pod reports the Running phase while the app container waits in `CrashLoopBackOff` after seven restarts. Pod diagnostics help you investigate. They do not establish cause.
 
 ## Check a live namespace
 
@@ -56,15 +54,26 @@ Each Deployment gets one state:
 
 ### Use it as a CI gate
 
+To check one release, name the Deployment you expect. Repeat `--expect` for additional workloads.
+
 ```bash
-riskroll status --kubeconfig ~/.kube/config --context prod --namespace my-app --fail-on-unhealthy
+riskroll status --kubeconfig ~/.kube/config --context my-context --namespace my-app --expect my-app/web
 ```
 
-The command exits with `1` when any Deployment is `degraded` or `unknown`, so a pipeline can stop before the next step.
+| Option | Pass condition |
+|---|---|
+| No gate | Valid input. Reports health without stopping the pipeline. |
+| `--expect namespace/name` | Every named Deployment is present and ready. Other workloads are ignored unless another gate is set. |
+| `--require-ready` | At least one Deployment exists and every Deployment is ready. |
+| `--fail-on-unhealthy` | At least one Deployment exists and none is degraded or unknown. Progressing, paused, terminating and scaled-down states can pass. |
+
+All selected gates must pass. In 0.2.0, **empty and Pod-only reports fail every gate**. Pod diagnostics alone do not decide Deployment readiness. The check reads one snapshot. It does not wait for an ongoing release.
+
+Exit code `0` means success, `1` means a failed gate and `2` means an input or operational error. A failed gate still prints the report with `gate.failures`.
 
 ### Review offline
 
-Save a snapshot and inspect it later, or share it with a colleague:
+Save a snapshot and inspect it locally. Keep real cluster exports private.
 
 ```bash
 kubectl --context my-context --namespace my-app get deployments.apps,pods -o json > snapshot.json
@@ -73,44 +82,45 @@ riskroll status --file snapshot.json --include-pods
 
 ## Roll back a Deployment
 
-Preview first (the default). RiskRoll shows the revision history and asks the Kubernetes API server to validate the rollback without applying it:
+**Preview → review → confirm → verify**
+
+1. Preview the previous retained revision. Add `--to-revision N` to choose one explicitly. The command reads only ReplicaSets controlled by this Deployment when resolving history and validates a conditional patch through a server dry run.
 
 ```bash
 riskroll rollback web --kubeconfig ~/.kube/config --context my-context --namespace my-app
 ```
 
-Apply it when you are sure:
+2. Check `from_revision`, `to_revision`, `changed_fields` and the current and target images and template hashes. Raw environment values are omitted. A matching template returns `rollout: skipped` and `changed: false` without patching. Paused, terminating and zero-replica Deployments are refused.
+
+3. To apply, repeat the same command with both flags below. Replace `PREVIEW_ID` with the returned `preview_id`. Keep any original `--to-revision` option. **A bare `--execute` no longer works.** Long options must be spelled out.
 
 ```bash
-riskroll rollback web --kubeconfig ~/.kube/config --context my-context --namespace my-app --execute
+riskroll rollback web --kubeconfig ~/.kube/config --context my-context --namespace my-app --execute --confirm PREVIEW_ID
 ```
 
-Add `--to-revision N` to choose a specific revision. With `--execute`, RiskRoll waits until the rollout completes.
+4. RiskRoll rechecks the plan and tests the UID, generation and resource version in the write itself. It polls for up to two minutes for the restored template, the expected new revision, controller observation and ready replicas. Restoring revision 1 from revision 2 normally produces revision 3. Check application health separately.
 
-> Rolling back a Deployment restores its Pod template only. It does not reverse database migrations, configuration in other systems or any other side effects of the release.
+### If execution stops
+
+Rollback reports use JSON schema version 2. Capture stdout even on exit 2. Argument parsing errors go to stderr.
+
+| Result | What to do |
+|---|---|
+| `write: not_attempted` | No persistent write was attempted. Resolve the error and preview again. |
+| `write: unknown` or `changed: null` | Inspect the live Deployment and history before any retry. The change may have taken effect. |
+| `write: acknowledged`, `rollout: unverified` or `degraded` | Check the reported phase and the live rollout. Never blindly repeat an undo. |
+| `rollout: superseded` | A competing change was observed. Review the new deployment with its owner. |
+
+Only the Pod template is restored. Database migrations, external configuration and release side effects require separate recovery steps. A preview ID identifies the reviewed plan. Kubernetes permissions still govern access.
 
 ## Permissions
 
-| Command | Kubernetes permissions needed in the namespace |
+| Command | Namespace permissions |
 |---|---|
-| `status` | `list` Deployments (and Pods with `--include-pods`) |
-| `rollback` (preview) | `get`, `list` Deployments and ReplicaSets; `patch` Deployments for the server-side dry run |
-| `rollback --execute` | the same, plus `watch` for the rollout status |
+| `status` | List Deployments and optionally Pods |
+| `rollback` preview and execution | Get and patch Deployments, list ReplicaSets. The server dry run needs patch permission. |
 
-Use credentials limited to the namespace you are working in.
-
-## How it compares
-
-| | `kubectl` alone | k9s / Lens | Argo Rollouts / Flagger | **RiskRoll Community** |
-|---|---|---|---|---|
-| Find unhealthy Deployments and Pods | Several commands, read by eye | Yes, interactive UI | Only for workloads they manage | **One command, one JSON report** |
-| Explains why (deadline, crash loop, image pull, scheduling) | Spread across `describe` output | Yes, in the UI | Rollout analysis only | **Yes, per Deployment and Pod** |
-| Rollback preview before changing anything | No | No | Not applicable | **Yes, server-side dry run** |
-| Waits until the rollback is healthy | Separate `rollout status` | No | Yes | **Yes** |
-| CI gate that fails on an unhealthy namespace | Write your own script | No | Yes, inside its own rollouts | **`--fail-on-unhealthy`** |
-| Install in the cluster | No | No | Yes, a controller and CRDs | **No, uses your kubeconfig** |
-
-RiskRoll Community does not replace a progressive-delivery controller: Argo Rollouts and Flagger run canaries and roll back automatically. It is a small, scriptable check and a safer manual rollback for any Deployment. Based on each project's public documentation; check their current docs for your setup.
+RiskRoll uses the selected kubeconfig and context. No in-cluster controller is required. [kubectl can also dry-run an undo](https://kubernetes.io/docs/reference/kubectl/generated/kubectl_rollout/kubectl_rollout_undo/). RiskRoll combines the revision history, template summary, confirmation and verification in a JSON workflow. Argo Rollouts and Flagger support progressive delivery. Community handles manual rollback.
 
 ## RiskRoll Enterprise
 
@@ -134,6 +144,13 @@ RiskRoll grew out of research on evidence-based automation in incident response:
 
 ```bash
 python3 -m unittest discover -s tests
+```
+
+For an optional integration test, start Docker and install kind and kubectl. The script creates a disposable cluster with a separate kubeconfig, tests a rollback and an overlapping deployment, and deletes that cluster. Run from the repo root.
+
+```bash
+docker pull nginx:stable-alpine
+python3 scripts/kind_smoke.py
 ```
 
 Bug reports and pull requests are welcome. See [SECURITY.md](SECURITY.md) for reporting vulnerabilities.

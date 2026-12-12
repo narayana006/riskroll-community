@@ -10,9 +10,7 @@ from pathlib import Path
 from . import __version__
 from .inputs import InputError
 from .rollback import manual_rollback
-from .status import deployment_status
-
-UNHEALTHY = {"degraded", "unknown"}
+from .status import deployment_status, evaluate_gate
 
 
 def emit(data):
@@ -24,11 +22,13 @@ def envelope(result):
 
 
 def parser():
-    main = argparse.ArgumentParser(prog="riskroll", description=__doc__)
+    main = argparse.ArgumentParser(prog="riskroll", description=__doc__, allow_abbrev=False)
     main.add_argument("--version", action="version", version=__version__)
     commands = main.add_subparsers(dest="command", required=True)
 
-    status = commands.add_parser("status", help="inspect Kubernetes Deployment rollout health")
+    status = commands.add_parser(
+        "status", allow_abbrev=False, help="inspect Kubernetes Deployment rollout health"
+    )
     source = status.add_mutually_exclusive_group(required=True)
     source.add_argument("--file", type=Path, help="saved kubectl get deployments -o json output")
     source.add_argument("--kubeconfig", type=Path, help="kubeconfig for a live read")
@@ -38,13 +38,25 @@ def parser():
     status.add_argument(
         "--fail-on-unhealthy",
         action="store_true",
-        help="exit 1 when any Deployment is degraded or unknown (useful in CI)",
+        help="fail if no Deployments are found or any is degraded or unknown",
+    )
+    status.add_argument(
+        "--require-ready", action="store_true", help="require a nonempty set of ready Deployments"
+    )
+    status.add_argument(
+        "--expect",
+        action="append",
+        default=[],
+        metavar="NAMESPACE/NAME",
+        help="require this Deployment to be present and ready (repeatable)",
     )
     status.add_argument("--context")
     status.add_argument("--namespace")
 
     rollback = commands.add_parser(
-        "rollback", help="roll a Deployment back to an earlier revision (preview by default)"
+        "rollback",
+        allow_abbrev=False,
+        help="roll a Deployment back to an earlier revision (preview by default)",
     )
     rollback.add_argument("deployment", help="Deployment name")
     rollback.add_argument("--kubeconfig", type=Path, required=True)
@@ -54,19 +66,26 @@ def parser():
     rollback.add_argument(
         "--execute", action="store_true", help="apply the rollback (otherwise preview only)"
     )
+    rollback.add_argument(
+        "--confirm",
+        metavar="PREVIEW_ID",
+        help="required with --execute, use the ID returned by preview",
+    )
     return main
 
 
 def run(args):
     if args.command == "status":
         report = deployment_status(args)
+        if args.fail_on_unhealthy or args.require_ready or args.expect:
+            report["gate"] = evaluate_gate(report["deployments"], args)
         emit(envelope(report))
-        if args.fail_on_unhealthy and any(
-            row["state"] in UNHEALTHY for row in report["deployments"]
-        ):
-            return 1
-        return 0
-    emit(envelope(manual_rollback(args)))
+        return 1 if "gate" in report and not report["gate"]["passed"] else 0
+    result = manual_rollback(args)
+    emit({"schema_version": 2, **result})
+    if "error" in result:
+        print("riskroll: " + result["error"], file=sys.stderr)
+        return 2
     return 0
 
 

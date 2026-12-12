@@ -18,6 +18,8 @@ def rollout_state(meta, paused, generation, observed, replicas, conditions):
     if any(conditions.get(k) == "Unknown" for k in ("Available", "Progressing", "ReplicaFailure")):
         return "unknown"
     desired = replicas["desired"]
+    if desired and not conditions:
+        return "unknown"
     if all(n == desired for n in replicas.values()):
         if desired == 0:
             return "scaled_down"
@@ -150,3 +152,34 @@ def deployment_status(args):
             raise InputError("Kubernetes returned an object outside the requested namespace")
         rows.sort(key=lambda r: (r["namespace"], r["name"]))
     return {"source": source, **resources}
+
+
+def evaluate_gate(rows, args):
+    """Evaluate Deployment observations only. A Pod need not belong to a release."""
+    expected = set()
+    for item in args.expect:
+        namespace, sep, name = item.partition("/")
+        if not sep:
+            raise InputError("--expect requires NAMESPACE/NAME")
+        resource_name(namespace, "namespace")
+        resource_name(name, "deployment name")
+        expected.add(item)
+
+    seen = set()
+    failures = []
+    for row in rows:
+        key = f"{row['namespace']}/{row['name']}"
+        if key in seen:
+            raise InputError(f"duplicate Deployment {key}")
+        seen.add(key)
+        state = row["state"]
+        strict = args.require_ready or key in expected
+        if (strict and state != "ready") or (
+            args.fail_on_unhealthy and state in ("unknown", "degraded")
+        ):
+            failures.append({"deployment": key, "state": state})
+    for key in sorted(expected - seen):
+        failures.append({"deployment": key, "state": "missing"})
+    if not rows and not expected:
+        failures.append({"state": "no_deployments"})
+    return {"passed": not failures, "failures": failures}
