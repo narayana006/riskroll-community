@@ -97,6 +97,19 @@ Add `--to-revision N` to choose a specific revision. With `--execute`, RiskRoll 
 
 Use credentials limited to the namespace you are working in.
 
+## How it compares
+
+| | `kubectl` alone | k9s / Lens | Argo Rollouts / Flagger | **RiskRoll Community** |
+|---|---|---|---|---|
+| Find unhealthy Deployments and Pods | Several commands, read by eye | Yes, interactive UI | Only for workloads they manage | **One command, one JSON report** |
+| Explains why (deadline, crash loop, image pull, scheduling) | Spread across `describe` output | Yes, in the UI | Rollout analysis only | **Yes, per Deployment and Pod** |
+| Rollback preview before changing anything | No | No | Not applicable | **Yes, server-side dry run** |
+| Waits until the rollback is healthy | Separate `rollout status` | No | Yes | **Yes** |
+| CI gate that fails on an unhealthy namespace | Write your own script | No | Yes, inside its own rollouts | **`--fail-on-unhealthy`** |
+| Install in the cluster | No | No | Yes, a controller and CRDs | **No, uses your kubeconfig** |
+
+RiskRoll Community does not replace a progressive-delivery controller: Argo Rollouts and Flagger run canaries and roll back automatically. It is a small, scriptable check and a safer manual rollback for any Deployment. Based on each project's public documentation; check their current docs for your setup.
+
 ## RiskRoll Enterprise
 
 The Community edition covers health checks and manual rollback. **RiskRoll Enterprise** adds:
