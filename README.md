@@ -7,7 +7,7 @@
 
 [![RiskRoll Community in 60 seconds: find what's broken, preview a rollback, roll back safely, and gate CI](https://raw.githubusercontent.com/narayana006/riskroll-community/main/docs/demo.gif)](https://riskroll-site.vercel.app/#community)
 
-[Watch the narrated overview](https://riskroll-site.vercel.app/#community) · The video shows 0.1.0. Use the 0.2.0 commands below for rollback.
+[Watch the narrated overview](https://riskroll-site.vercel.app/#community) · The video shows 0.1.0. Rollback in 0.2.0 adds a confirmation step, described below.
 
 **See which Kubernetes Deployments are unhealthy and why, and roll one back safely, from one small command-line tool.**
 
@@ -18,17 +18,24 @@ RiskRoll Community reads your Deployments and Pods and reports plainly what is w
 - **Read-only by default.** Nothing in the cluster changes unless you ask
 - JSON output that works in scripts and CI pipelines
 
-## Install and try it without a cluster
-
-This checkout contains **0.2.0**. From the repository root, install it in a Python 3.11+ virtual environment. Check the version before using the new flags.
+## Install
 
 ```bash
-python -m pip install .
+python -m pip install riskroll
 riskroll --version
-riskroll status --file examples/deployments-and-pods.json --include-pods
 ```
 
-For the latest published release, use `python -m pip install riskroll`. If you only installed the package, [download the sample snapshot](https://raw.githubusercontent.com/narayana006/riskroll-community/a67a95ac1312498419dafe4d3c4f9b2c80a09a27/examples/deployments-and-pods.json) and use its local path with `--file`.
+Requires Python 3.11 or later. Already on 0.1.0? Run `python -m pip install --upgrade riskroll`. See [what's new in 0.2.0](#whats-new-in-020).
+
+## Try it without a cluster
+
+[Download the sample snapshot](https://raw.githubusercontent.com/narayana006/riskroll-community/main/examples/deployments-and-pods.json) (or use `examples/deployments-and-pods.json` in a clone) and run:
+
+```bash
+riskroll status --file deployments-and-pods.json --include-pods
+```
+
+RiskRoll reports the Deployment `web` as `degraded` (`ProgressDeadlineExceeded`) and its Pod waiting in `CrashLoopBackOff` after 7 restarts.
 
 **Why is the Pod Running while the rollout has failed?** The sample Deployment has one available replica out of two and exceeded its progress deadline. Its Pod reports the Running phase while the app container waits in `CrashLoopBackOff` after seven restarts. Pod diagnostics help you investigate. They do not establish cause.
 
@@ -113,6 +120,15 @@ Rollback reports use JSON schema version 2. Capture stdout even on exit 2. Argum
 | `rollout: superseded` | A competing change was observed. Review the new deployment with its owner. |
 
 Only the Pod template is restored. Database migrations, external configuration and release side effects require separate recovery steps. A preview ID identifies the reviewed plan. Kubernetes permissions still govern access.
+
+## What's new in 0.2.0
+
+- **Confirmed rollback.** `--execute` now also needs `--confirm PREVIEW_ID` from a fresh preview, so you apply exactly the plan you reviewed.
+- **Healthy-workload guard.** Rolling back a `ready` Deployment needs `--allow-healthy`. Stale, missing or contradictory health evidence stops the rollback.
+- **Safer writes and verification.** The write is tied to the Deployment's UID, generation and resource version. Verification follows autoscaler changes, detects drift and reports competing releases instead of overwriting them.
+- **Stricter CI gates.** New `--expect namespace/name` and `--require-ready` gates. Empty, Pod-only or partial inputs fail every gate. Exit codes are `0` pass, `1` failed gate, `2` error.
+- **More accurate states.** A paused rollout, a missed deadline after a pause and a loss of availability after completion are each classified correctly.
+- Rollback JSON uses schema version 2. Full details are in the [release notes](https://github.com/narayana006/riskroll-community/releases/tag/v0.2.0).
 
 ## Permissions
 
