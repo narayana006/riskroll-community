@@ -25,7 +25,7 @@ python -m pip install riskroll
 riskroll --version
 ```
 
-Requires Python 3.11 or later. Already on 0.1.0? Run `python -m pip install --upgrade riskroll`. See [what's new in 0.2.0](#whats-new-in-020).
+Requires Python 3.11 or later. Already installed? Run `python -m pip install --upgrade riskroll`. See [what's new in 0.2.1](#whats-new-in-021).
 
 ## Try it without a cluster
 
@@ -37,7 +37,7 @@ riskroll status --file deployments-and-pods.json --include-pods
 
 RiskRoll reports the Deployment `web` as `degraded` (`ProgressDeadlineExceeded`) and its Pod waiting in `CrashLoopBackOff` after 7 restarts.
 
-**Why is the Pod Running while the rollout has failed?** The sample Deployment has one available replica out of two and exceeded its progress deadline. Its Pod reports the Running phase while the app container waits in `CrashLoopBackOff` after seven restarts. Pod diagnostics help you investigate. They do not establish cause.
+**Why is the Pod Running while the rollout has failed?** The sample Deployment has one available replica out of two and exceeded its progress deadline. Its Pod reports the Running phase while the app container waits in `CrashLoopBackOff` after seven restarts. When Kubernetes reports a previous termination, `previous_termination` shows its reason and exit code separately from the current container state. Pod diagnostics help you investigate. They do not establish cause.
 
 ## Check a live namespace
 
@@ -61,7 +61,7 @@ Each Deployment gets one state:
 
 ### Use it as a CI gate
 
-To check one Deployment, supply its namespace and name. This checks readiness in the supplied observation. It cannot prove the snapshot is recent or identify a specific release. Repeat `--expect` for additional workloads.
+**For promotion, use `--expect` with a fresh observation of the intended workload.** Supply its namespace and name. This checks readiness in the supplied observation. It cannot prove the snapshot is recent or identify a specific release. Repeat `--expect` for additional workloads.
 
 ```bash
 riskroll status --kubeconfig ~/.kube/config --context my-context --namespace my-app --expect my-app/web
@@ -72,19 +72,24 @@ riskroll status --kubeconfig ~/.kube/config --context my-context --namespace my-
 | No gate | Valid input. Reports health without stopping the pipeline. |
 | `--expect namespace/name` | Every named Deployment is present and ready. Other workloads are ignored unless another gate is set. |
 | `--require-ready` | At least one Deployment exists and every Deployment is ready. |
-| `--fail-on-unhealthy` | At least one Deployment exists and none is degraded or unknown. Progressing, paused, terminating and scaled-down states can pass. A missed deadline still fails after a pause. |
+| `--fail-on-unhealthy` | At least one Deployment exists, none is degraded or unknown, and each positive replica target has at least one available replica. Progressing, paused, terminating and scaled-down states can still pass. |
 
 All selected gates must pass. In 0.2.0, **empty and Pod-only reports fail every gate**. Pod diagnostics alone do not decide Deployment readiness. A nonempty continuation token, a positive remaining item count or duplicate JSON keys invalidate the input. Conflicting replica observations cannot establish readiness. The check reads one snapshot. It does not wait for an ongoing release.
 
 Exit code `0` means success, `1` means a failed gate and `2` means an input or operational error. A failed gate still prints the report with `gate.failures`.
 
+**Startup behavior changed in 0.2.1.** Even during an initial rollout, zero available replicas with a positive goal fails `--fail-on-unhealthy`. This applies when progress deadlines are disabled or `maxUnavailable` permits zero serving replicas. A temporarily unavailable workload can recover. A failed check alone is insufficient evidence for an automatic rollback.
+
+Each gate records its options in `gate.policy`. Deployment rows include `uid` and `resource_version` when supplied. A missing `spec.replicas` yields a null desired count and `unknown`. Supply an actual controller observation with the desired count and an Available condition for positive goals. Known contradictions, such as Progressing=True paired with ProgressDeadlineExceeded, block promotion and rollback.
+
 ### Review offline
 
-Save a snapshot and inspect it locally. Keep real cluster exports private.
+Save a snapshot and inspect it locally only if the export succeeds. Keep real cluster exports private. Use UTF-8 or UTF-16 with a byte order mark. The report records the exact file digest in `source.sha256`.
 
 ```bash
-kubectl --context my-context --namespace my-app get deployments.apps,pods -o json > snapshot.json
-riskroll status --file snapshot.json --include-pods
+snapshot=$(mktemp) &&
+  kubectl --context my-context --namespace my-app get deployments.apps,pods -o json > "$snapshot" &&
+  riskroll status --file "$snapshot" --include-pods
 ```
 
 ## Roll back a Deployment
@@ -105,7 +110,7 @@ riskroll rollback web --kubeconfig ~/.kube/config --context my-context --namespa
 riskroll rollback web --kubeconfig ~/.kube/config --context my-context --namespace my-app --execute --confirm PREVIEW_ID
 ```
 
-4. RiskRoll rechecks the plan and tests the UID, generation and resource version in the write itself. It polls for up to two minutes for the restored template, the expected new revision, controller observation and ready replicas. Restoring revision 1 from revision 2 normally produces revision 3. If an autoscaler changes the replica count during verification, RiskRoll checks the new target and reports `scaled`, the latest `desired_replicas` and the observed sequence in `replica_goals`. Unrelated changes to Deployment labels or annotations stop verification with `drift`. Check application health separately.
+4. RiskRoll rechecks the plan and tests the UID, generation and resource version in the write itself. It polls for up to two minutes for the restored template, the expected new revision, controller observation and ready replicas. Restoring revision 1 from revision 2 normally produces revision 3. If an autoscaler changes the replica count during verification, RiskRoll checks the new target and reports `scaled`, the latest `desired_replicas` and the observed sequence in `replica_goals`. A temporary capacity shortfall or an inherited failure can clear within the same two-minute window. RiskRoll only polls during this wait. A new explicit controller failure stops verification. Scaling to zero records the zero target and stops with an unverified result. Unrelated changes to Deployment labels or annotations stop verification with `drift`. Check application health separately.
 
 ### If execution stops
 
@@ -120,6 +125,13 @@ Rollback reports use JSON schema version 2. Capture stdout even on exit 2. Argum
 | `rollout: superseded` | A competing change was observed. Review the new deployment with its owner. |
 
 Only the Pod template is restored. Database migrations, external configuration and release side effects require separate recovery steps. A preview ID identifies the reviewed plan. Kubernetes permissions still govern access.
+
+## What's new in 0.2.1
+
+- Stricter checks for missing replica targets, conflicting conditions, and zero availability. Review the [CI gate behavior](#use-it-as-a-ci-gate) before upgrading.
+- Rollback verification allows time for transient conditions to clear and reports a scale-down to zero accurately.
+- Status JSON includes gate configuration, snapshot identity and the previous container exit when available. Existing JSON fields retain their names.
+- Repeated single-value options such as `--file`, `--context` and `--confirm` now produce an argument error. Repeat `--expect` to select several workloads.
 
 ## What's new in 0.2.0
 

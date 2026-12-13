@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import codecs
+import hashlib
 import json
 from pathlib import Path
 
@@ -66,6 +68,10 @@ def decode(text, source):
 
 def read_json(path):
     try:
-        return decode(Path(path).read_text(encoding="utf-8-sig"), path)
+        data = Path(path).read_bytes()
+        encoding = (
+            "utf-16" if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)) else "utf-8-sig"
+        )
+        return decode(data.decode(encoding), path), hashlib.sha256(data).hexdigest()
     except (OSError, UnicodeError) as exc:
         raise InputError(f"{path}: {exc}") from exc

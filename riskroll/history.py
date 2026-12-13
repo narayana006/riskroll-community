@@ -74,7 +74,7 @@ def pod_template(obj, *, replica_set=False):
     return template
 
 
-def deployment(obj, namespace, name):
+def deployment(obj, namespace, name, *, allow_zero=False):
     meta = mapping(obj.get("metadata"), "Deployment metadata")
     if (obj.get("apiVersion"), obj.get("kind"), meta.get("namespace"), meta.get("name")) != (
         "apps/v1",
@@ -89,7 +89,7 @@ def deployment(obj, namespace, name):
     spec = mapping(obj.get("spec"), "Deployment spec")
     if meta.get("deletionTimestamp") or spec.get("paused", False) is not False:
         raise InputError("cannot roll back a terminating or paused Deployment")
-    integer(spec.get("replicas", 1), "replicas", 1)
+    integer(spec.get("replicas"), "spec.replicas", 0 if allow_zero else 1)
     return meta
 
 

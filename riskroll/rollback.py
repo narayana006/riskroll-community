@@ -79,6 +79,15 @@ def remaining(deadline):
     return budget
 
 
+def failure_signals(conditions):
+    """A prior failure can remain visible while the new ReplicaSet starts."""
+    return {
+        (c["type"], c["reason"])
+        for c in conditions
+        if (c["type"], c["status"]) in {("Progressing", "False"), ("ReplicaFailure", "True")}
+    }
+
+
 def verify(api, resource, applied, result):
     """Verify the restored revision and template against the current replica goal."""
     deadline = time.monotonic() + 120
@@ -86,7 +95,8 @@ def verify(api, resource, applied, result):
     old = result["from_revision"]
     expected = old + 1
     result["expected_revision"] = expected
-    scale_history = [applied["spec"].get("replicas", 1)]
+    inherited = failure_signals(result["source_health"]["conditions"])
+    scale_history = [applied["spec"]["replicas"]]
     result["replica_goals"] = scale_history
     last_generation = base["generation"]
     last_revision = old
@@ -94,7 +104,7 @@ def verify(api, resource, applied, result):
     while True:
         obj = read(api, resource, timeout=remaining(deadline))
         remaining(deadline)
-        meta = deployment(obj, api.namespace, result["deployment"])
+        meta = deployment(obj, api.namespace, result["deployment"], allow_zero=True)
         number = revision(meta)
         if (
             meta["uid"] != base["uid"]
@@ -104,13 +114,16 @@ def verify(api, resource, applied, result):
         ):
             result["rollout"] = "superseded"
             raise InputError("another rollout replaced the reviewed Deployment or template")
-        desired = obj["spec"].get("replicas", 1)
+        desired = obj["spec"]["replicas"]
         if desired != scale_history[-1]:
             scale_history.append(desired)
         row = deployment_row(obj, False)
         result.update(
             observed_state=row["state"], desired_replicas=desired, scaled=len(scale_history) > 1
         )
+        if desired == 0:
+            result["observed_state"] = "scaled_down"
+            raise InputError("Deployment was scaled to zero, cannot verify recovery")
         # Allow an increment for each observed scale transition and at most
         # one for the controller revision. Reject unrelated configuration edits.
         if (
@@ -128,9 +141,13 @@ def verify(api, resource, applied, result):
                 remaining(deadline)
                 result.update(rollout="complete", verified_revision=number)
                 return
-            if row["state"] == "degraded":
+            # A temporary capacity shortfall or a carried-over deadline is
+            # inconclusive. Poll within the same budget, never repeat the patch.
+            signals = failure_signals(row["conditions"])
+            if row["state"] == "degraded" and signals - inherited:
                 result["rollout"] = "degraded"
-                raise InputError("restored Deployment is degraded")
+                raise InputError("restored Deployment reports a new failure")
+            inherited.intersection_update(signals)
         time.sleep(min(1, remaining(deadline)))
 
 

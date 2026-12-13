@@ -87,12 +87,15 @@ class DeploymentStatusTests(unittest.TestCase):
                 d = deployment()
                 d["spec"].update(spec)
                 d["status"].update(status)
+                if state == "degraded":
+                    d["status"].update(availableReplicas=0, readyReplicas=0)
+                    d["status"]["conditions"].append({"type": "Available", "status": "False"})
                 d["metadata"].update(extra)
                 row = self.snapshot(d)["deployments"][0]
                 self.assertEqual(row["state"], state)
                 if state == "degraded":
                     self.assertEqual(
-                        row["conditions"][0]["reason"], status["conditions"][0]["reason"]
+                        row["conditions"][1]["reason"], status["conditions"][0]["reason"]
                     )
 
     def test_scaled_down_and_unobserved_typed_list(self):
@@ -104,7 +107,7 @@ class DeploymentStatusTests(unittest.TestCase):
         b["metadata"]["name"] = "billing"
         del b["status"]
         rows = self.snapshot({"apiVersion": "apps/v1", "kind": "DeploymentList", "items": [a, b]})
-        self.assertEqual(rows["source"], {"type": "snapshot"})
+        self.assertEqual(rows["source"]["type"], "snapshot")
         self.assertEqual(
             [(r["name"], r["state"]) for r in rows["deployments"]],
             [("billing", "unknown"), ("checkout", "scaled_down")],
@@ -218,3 +221,66 @@ class DeploymentStatusTests(unittest.TestCase):
         self.assertIn("multiple", self.snapshot(listing, "--include-pods", expected=2))
         pod["apiVersion"] = "invalid"
         self.assertIn("v1 Pod", self.snapshot(listing, "--include-pods", expected=2))
+
+    def test_snapshot_encodings_and_byte_digest(self):
+        import hashlib
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "status.json"
+            for encoding in ("utf-8", "utf-8-sig", "utf-16"):
+                data = json.dumps(deployment()).encode(encoding)
+                path.write_bytes(data)
+                report = self.command("--file", str(path))
+                self.assertEqual(report["source"]["sha256"], hashlib.sha256(data).hexdigest())
+                self.assertEqual(report["deployments"][0]["state"], "ready")
+
+    def test_repeated_single_value_options_rejected_before_io(self):
+        for flag, value in [
+            ("--file", "snapshot.json"),
+            ("--context", "dev"),
+            ("--namespace", "shop"),
+            ("--kubeconfig", "config"),
+            ("--to-revision", "2"),
+            ("--confirm", "id"),
+        ]:
+            cmd = ["status"] if flag == "--file" else ["rollback", "web"]
+            if flag not in {"--file", "--kubeconfig"}:
+                cmd += ["--kubeconfig", "config"]
+            error = io.StringIO()
+            with (
+                patch("subprocess.run", side_effect=AssertionError),
+                contextlib.redirect_stderr(error),
+                self.assertRaises(SystemExit) as exc,
+            ):
+                main([*cmd, flag, value, f"{flag}={value}"])
+            self.assertEqual(exc.exception.code, 2)
+            self.assertIn("only be supplied once", error.getvalue())
+
+    def test_previous_exit_separate_from_present_wait(self):
+        pod = {
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {"namespace": "shop", "name": "demo"},
+            "status": {
+                "containerStatuses": [
+                    {
+                        "name": "web",
+                        "state": {"waiting": {"reason": "CrashLoopBackOff"}},
+                        "lastState": {
+                            "terminated": {
+                                "reason": "OOMKilled",
+                                "exitCode": 137,
+                                "message": "not for report",
+                            }
+                        },
+                    }
+                ]
+            },
+        }
+        combined = {"apiVersion": "v1", "kind": "List", "items": [deployment(), pod]}
+        self.assertIn("--include-pods", self.snapshot(combined, expected=2))
+        result = self.snapshot(combined, "--include-pods")
+        app = result["pods"][0]["containers"][0]
+        self.assertEqual(app["reason"], "CrashLoopBackOff")
+        self.assertEqual(app["previous_termination"], {"reason": "OOMKilled", "exit_code": 137})
+        self.assertEqual(result["deployments"][0]["state"], "ready")

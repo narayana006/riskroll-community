@@ -3,14 +3,32 @@
 from .inputs import InputError, array, complete_list, decode, integer, mapping, read_json, word
 from .kube import Kubernetes, resource_name
 
+# Only validate standard pairs. Controllers may add other reasons.
+REASON_STATUS = {
+    "Available": {"MinimumReplicasAvailable": "True", "MinimumReplicasUnavailable": "False"},
+    "Progressing": {
+        "ProgressDeadlineExceeded": "False",
+        "ReplicaSetCreateError": "False",
+        "NewReplicaSetAvailable": "True",
+        "NewReplicaSetCreated": "True",
+        "FoundNewReplicaSet": "True",
+        "ReplicaSetUpdated": "True",
+        "DeploymentPaused": "Unknown",
+        "DeploymentResumed": "Unknown",
+    },
+    "ReplicaFailure": {"FailedCreate": "True", "FailedDelete": "True"},
+}
 
-def rollout_state(meta, paused, generation, observed, replicas, conditions, progress_reason):
+
+def rollout_state(meta, paused, generation, observed, replicas, conditions, reasons):
+    desired = replicas["desired"]
+    if desired is None:
+        return "unknown"
     if meta.get("deletionTimestamp"):
         return "terminating"
     if observed != generation:
         return "unknown"
     total = replicas["replicas"]
-    desired = replicas["desired"]
     complete_counts = all(
         replicas[k] == desired
         for k in ("replicas", "updatedReplicas", "readyReplicas", "availableReplicas")
@@ -25,6 +43,16 @@ def rollout_state(meta, paused, generation, observed, replicas, conditions, prog
     ):
         return "unknown"
 
+    for kind, reason in reasons.items():
+        expected = REASON_STATUS.get(kind, {}).get(reason)
+        if expected is not None and conditions[kind] != expected:
+            return "unknown"
+    available = conditions.get("Available")
+    if desired and (
+        available is None or (available == "False" and replicas["availableReplicas"] >= desired)
+    ):
+        return "unknown"
+    progress_reason = reasons.get("Progressing")
     progressing = conditions.get("Progressing")
     normal_pause = paused and progress_reason == "DeploymentPaused"
     if (
@@ -46,7 +74,9 @@ def rollout_state(meta, paused, generation, observed, replicas, conditions, prog
         return "degraded"
     if paused:
         return "paused"
-    if desired and not ({"Available", "Progressing"} & conditions.keys()):
+    # Without a progress deadline the controller can omit Progressing altogether.
+    # Below minimum availability there is then no evidence of an active rollout.
+    if desired and available == "False" and progressing is None:
         return "unknown"
     if complete_counts:
         if desired == 0:
@@ -73,7 +103,7 @@ def deployment_row(item, typed_list):
     if not isinstance(paused, bool):
         raise InputError("spec.paused must be a boolean")
     replicas = {
-        "desired": integer(spec.get("replicas", 1), "spec.replicas"),
+        "desired": integer(spec["replicas"], "spec.replicas") if "replicas" in spec else None,
         **{
             k: integer(status.get(k, 0), "status." + k)
             for k in (
@@ -86,7 +116,7 @@ def deployment_row(item, typed_list):
         },
     }
     conditions = {}
-    progress_reason = None
+    reasons = {}
     evidence = []
     for raw in array(status.get("conditions", []), "status.conditions"):
         c = mapping(raw, "condition")
@@ -94,18 +124,19 @@ def deployment_row(item, typed_list):
         value = c.get("status")
         if kind in conditions or value not in ("True", "False", "Unknown"):
             raise InputError("duplicate condition or invalid condition status")
-        if kind == "Progressing":
-            progress_reason = c.get("reason")
+        if "reason" in c and not isinstance(c["reason"], str):
+            raise InputError("condition reason must be a string")
+        reasons[kind] = c.get("reason")
         conditions[kind] = value
         evidence.append({"type": kind, "status": value, "reason": c.get("reason")})
     return {
         "namespace": resource_name(meta.get("namespace"), "namespace"),
         "name": resource_name(meta.get("name"), "deployment name"),
         "generation": generation,
+        "uid": meta.get("uid"),
+        "resource_version": meta.get("resourceVersion"),
         "observed_generation": observed,
-        "state": rollout_state(
-            meta, paused, generation, observed, replicas, conditions, progress_reason
-        ),
+        "state": rollout_state(meta, paused, generation, observed, replicas, conditions, reasons),
         "replicas": replicas,
         "conditions": sorted(evidence, key=lambda c: c["type"]),
     }
@@ -131,6 +162,8 @@ def pod_row(item):
                 raise InputError("container reports multiple current states")
             current = next(iter(state), None)
             details = mapping(state[current], "container state details") if current else {}
+            last = mapping(container.get("lastState", {}), "last container state")
+            previous = mapping(last.get("terminated", {}), "previous termination")
             containers.append(
                 {
                     "group": group,
@@ -140,6 +173,11 @@ def pod_row(item):
                     "exit_code": details.get("exitCode"),
                     "ready": container.get("ready"),
                     "restarts": container.get("restartCount"),
+                    "previous_termination": (
+                        {"reason": previous.get("reason"), "exit_code": previous.get("exitCode")}
+                        if previous
+                        else None
+                    ),
                 }
             )
     return {
@@ -156,8 +194,8 @@ def deployment_status(args):
     if args.file is not None:
         if args.context is not None or args.namespace is not None:
             raise InputError("--context and --namespace apply only to live cluster reads")
-        raw = read_json(args.file)
-        source = {"type": "snapshot"}
+        raw, digest = read_json(args.file)
+        source = {"type": "snapshot", "sha256": digest}
     else:
         if not args.context or not args.namespace:
             raise InputError("live status requires --kubeconfig, --context and --namespace")
@@ -180,7 +218,9 @@ def deployment_status(args):
         resources["pods"] = []
     for raw_item in items:
         item = mapping(raw_item, "Kubernetes object")
-        if args.include_pods and kind == "List" and item.get("kind") == "Pod":
+        if kind == "List" and item.get("kind") == "Pod":
+            if not args.include_pods:
+                raise InputError("combined Deployment and Pod list requires --include-pods")
             resources["pods"].append(pod_row(item))
         else:
             resources["deployments"].append(deployment_row(item, kind == "DeploymentList"))
@@ -211,12 +251,25 @@ def evaluate_gate(rows, args):
         seen.add(key)
         state = row["state"]
         strict = args.require_ready or key in expected
+        counts = row["replicas"]
+        zero_available = bool(counts["desired"]) and counts["availableReplicas"] == 0
         if (strict and state != "ready") or (
-            args.fail_on_unhealthy and state in ("unknown", "degraded")
+            args.fail_on_unhealthy and (state in ("unknown", "degraded") or zero_available)
         ):
-            failures.append({"deployment": key, "state": state})
+            failure = {"deployment": key, "state": state}
+            if args.fail_on_unhealthy and zero_available:
+                failure["reason"] = "zero_available_replicas"
+            failures.append(failure)
     for key in sorted(expected - seen):
         failures.append({"deployment": key, "state": "missing"})
     if not rows and not expected:
         failures.append({"state": "no_deployments"})
-    return {"passed": not failures, "failures": failures}
+    return {
+        "passed": not failures,
+        "failures": failures,
+        "policy": {
+            "expect": sorted(expected),
+            "require_ready": args.require_ready,
+            "fail_on_unhealthy": args.fail_on_unhealthy,
+        },
+    }

@@ -270,7 +270,8 @@ class RollbackTests(unittest.TestCase):
             readyReplicas=0,
             availableReplicas=0,
             conditions=[
-                {"type": "Progressing", "status": "False", "reason": "ProgressDeadlineExceeded"}
+                {"type": "Progressing", "status": "False", "reason": "ProgressDeadlineExceeded"},
+                {"type": "Available", "status": "False"},
             ],
         )
         preview = self.invoke([failed, replicas(), replacement()])
@@ -443,3 +444,108 @@ class RollbackTests(unittest.TestCase):
         report = self.invoke([obj, listing, preview])
         self.assertIn("preview_id", report)
         self.assertNotIn("metadata", self.patches[0][-1]["value"])
+
+    def test_ambiguous_source_never_previews_or_applies(self):
+        missing = deployment()
+        del missing["spec"]["replicas"]
+        partial = deployment()
+        partial["status"]["conditions"] = [
+            {"type": "Progressing", "status": "True", "reason": "ReplicaSetUpdated"}
+        ]
+        contradictory = deployment()
+        contradictory["status"]["conditions"] = [
+            {"type": "Available", "status": "False"},
+            {"type": "Progressing", "status": "True", "reason": "NewReplicaSetAvailable"},
+        ]
+        invalid = deployment()
+        invalid["status"]["conditions"][0]["reason"] = "MinimumReplicasUnavailable"
+        for obj in [missing, partial, contradictory, invalid]:
+            for flags in ([], ["--execute", "--confirm", "old", "--allow-healthy"]):
+                report = self.invoke([obj], *flags, expected=2)
+                self.assertEqual(report["write"], "not_attempted")
+                self.assertEqual(len(self.calls), 1)
+                self.assertFalse(self.patches)
+
+    def test_poll_through_scale_up_capacity_shortfall(self):
+        flags = self.execution()
+        scaling = deployment(1, 3, 4)
+        scaling["spec"]["replicas"] = 4
+        scaling["status"].update(
+            replicas=4,
+            updatedReplicas=4,
+            unavailableReplicas=3,
+            conditions=[
+                {"type": "Available", "status": "False"},
+                {"type": "Progressing", "status": "True", "reason": "NewReplicaSetAvailable"},
+            ],
+        )
+        recovered = deepcopy(scaling)
+        recovered["status"].update(readyReplicas=4, availableReplicas=4, unavailableReplicas=0)
+        recovered["status"]["conditions"][0]["status"] = "True"
+        replies = [deployment(), replicas(), replacement(), replacement(), scaling]
+        with patch("riskroll.rollback.time.sleep") as sleep:
+            report = self.invoke([*replies, recovered], *flags)
+        sleep.assert_called_once()
+        self.assertEqual(report["replica_goals"], [1, 4])
+        self.assertEqual(report["rollout"], "complete")
+        self.assertEqual(len(self.patches), 2)
+        with patch("riskroll.rollback.time.monotonic", side_effect=[0, 1, 2, 121]):
+            report = self.invoke(replies, *flags, expected=2)
+        self.assertEqual(report["rollout"], "unverified")
+        self.assertEqual(report["observed_state"], "degraded")
+        self.assertIn("timed out", report["error"])
+
+    def test_inherited_deadline_can_recover_but_new_failure_stops(self):
+        failed = deployment()
+        failed["status"].update(
+            readyReplicas=0,
+            availableReplicas=0,
+            conditions=[
+                {"type": "Available", "status": "False"},
+                {"type": "Progressing", "status": "False", "reason": "ProgressDeadlineExceeded"},
+            ],
+        )
+        draining = deployment(1, 3, 3)
+        draining["status"] = {**failed["status"], "observedGeneration": 3, "updatedReplicas": 0}
+        # A new deadline failure is conclusive when the source was healthy.
+        flags = self.execution()
+        report = self.invoke(
+            [deployment(), replicas(), replacement(), replacement(), draining], *flags, expected=2
+        )
+        self.assertEqual(report["rollout"], "degraded")
+        after = replacement()
+        final = deployment(1, 3, 3)
+        for obj in [failed, draining, after, final]:
+            obj["spec"]["strategy"] = {"type": "Recreate"}
+        preview = self.invoke([failed, replicas(), after])
+        with patch("riskroll.rollback.time.sleep") as sleep:
+            report = self.invoke(
+                [failed, replicas(), after, after, draining, final],
+                "--execute",
+                "--confirm",
+                preview["preview_id"],
+            )
+        sleep.assert_called_once()
+        self.assertEqual(report["rollout"], "complete")
+        self.assertEqual(len(self.patches), 2)
+
+    def test_scale_to_zero_reports_actual_goal_before_stopping(self):
+        flags = self.execution()
+        partial = deployment(1, 3, 3)
+        partial["status"]["updatedReplicas"] = 0
+        zero = deployment(1, 3, 4)
+        zero["spec"]["replicas"] = 0
+        zero["status"] = {"observedGeneration": 4}
+        with patch("riskroll.rollback.time.sleep"):
+            result = self.invoke(
+                [deployment(), replicas(), replacement(), replacement(), partial, zero],
+                *flags,
+                expected=2,
+            )
+        self.assertEqual(result["desired_replicas"], 0)
+        self.assertEqual(result["replica_goals"], [1, 0])
+        self.assertEqual(result["observed_state"], "scaled_down")
+        self.assertEqual(result["rollout"], "unverified")
+        self.assertNotIn("verified_revision", result)
+        self.invoke([zero], expected=2)
+        self.assertFalse(self.patches)

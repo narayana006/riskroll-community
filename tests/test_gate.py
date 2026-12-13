@@ -73,7 +73,7 @@ class GateTests(unittest.TestCase):
         for state in ("progressing", "scaled_down", "terminating", "paused", "unknown"):
             d = ready()
             if state == "progressing":
-                d["status"]["availableReplicas"] = 0
+                d["status"]["updatedReplicas"] = 0
                 self.report([d], "--fail-on-unhealthy", expected=0)
             elif state == "scaled_down":
                 d["spec"]["replicas"] = 0
@@ -116,8 +116,9 @@ class GateTests(unittest.TestCase):
             report = self.report([obj], *flags, expected=1)
             self.assertEqual(report["deployments"][0]["state"], "degraded")
         obj["status"]["conditions"][1]["reason"] = "ReplicaSetUpdated"
-        report = self.report([obj], "--fail-on-unhealthy", expected=0)
+        report = self.report([obj], "--fail-on-unhealthy", expected=1)
         self.assertEqual(report["deployments"][0]["state"], "progressing")
+        self.assertEqual(report["gate"]["failures"][0]["reason"], "zero_available_replicas")
 
     def test_pause_preserves_failure_and_unknown_conditions(self):
         for paused, value, reason, state in [
@@ -134,3 +135,70 @@ class GateTests(unittest.TestCase):
             report = self.report([obj], "--fail-on-unhealthy", expected=int(state != "paused"))
             self.assertEqual(report["deployments"][0]["state"], state)
             self.report([obj], "--require-ready", expected=1)
+
+    def test_missing_and_contradictory_evidence_blocks_all_gates(self):
+        no_goal = ready()
+        del no_goal["spec"]["replicas"]
+        no_available = ready()
+        no_available["status"]["conditions"] = [
+            {"type": "Progressing", "status": "True", "reason": "ReplicaSetUpdated"}
+        ]
+        pause = ready()
+        pause["spec"]["paused"] = True
+        pause["status"] = {"observedGeneration": 1}
+        bad_progress = ready()
+        bad_progress["status"]["conditions"].append(
+            {"type": "Progressing", "status": "True", "reason": "ProgressDeadlineExceeded"}
+        )
+        bad_available = ready()
+        bad_available["status"]["conditions"][0]["reason"] = "MinimumReplicasUnavailable"
+        conflict = ready()
+        conflict["status"]["conditions"][0]["status"] = "False"
+        conflict["status"]["conditions"].append(
+            {"type": "Progressing", "status": "True", "reason": "NewReplicaSetAvailable"}
+        )
+        for obj in (no_goal, no_available, pause, bad_progress, bad_available, conflict):
+            for flags in [["--require-ready"], ["--fail-on-unhealthy"], ["--expect", "shop/web"]]:
+                with self.subTest(obj=obj, flags=flags):
+                    row = self.report([obj], *flags, expected=1)["deployments"][0]
+                    self.assertEqual(row["state"], "unknown")
+                    if obj is no_goal:
+                        self.assertIsNone(row["replicas"]["desired"])
+
+    def test_no_available_replicas_with_or_without_progress_deadline(self):
+        for minimum in ("True", "False"):
+            obj = ready()
+            obj["spec"]["progressDeadlineSeconds"] = 2147483647
+            obj["status"] = {
+                "observedGeneration": 1,
+                "replicas": 1,
+                "updatedReplicas": 1,
+                "unavailableReplicas": 1,
+                "conditions": [{"type": "Available", "status": minimum}],
+            }
+            if minimum == "True":
+                obj["spec"]["strategy"] = {
+                    "type": "RollingUpdate",
+                    "rollingUpdate": {"maxUnavailable": 1},
+                }
+            gate = self.report([obj], "--fail-on-unhealthy", expected=1)["gate"]
+            self.assertEqual(gate["failures"][0]["reason"], "zero_available_replicas")
+            self.report([obj], "--expect", "shop/web", expected=1)
+        obj["spec"]["replicas"] = 0
+        obj["status"] = {"observedGeneration": 1}
+        self.report([obj], "--fail-on-unhealthy", expected=0)
+
+    def test_record_gate_policy_and_object_identity(self):
+        obj = ready()
+        obj["metadata"].update(uid="d1", resourceVersion="123")
+        obj["status"]["conditions"][0]["reason"] = "CustomControllerReason"
+        report = self.report([obj], "--expect", "shop/web", "--require-ready", expected=0)
+        self.assertEqual(
+            report["gate"]["policy"],
+            {"expect": ["shop/web"], "require_ready": True, "fail_on_unhealthy": False},
+        )
+        self.assertEqual(report["deployments"][0]["uid"], "d1")
+        self.assertEqual(report["deployments"][0]["resource_version"], "123")
+        self.assertNotEqual(
+            report["gate"], self.report([obj], "--fail-on-unhealthy", expected=0)["gate"]
+        )
