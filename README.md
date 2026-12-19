@@ -169,6 +169,10 @@ RiskRoll grew out of research on evidence-based automation in incident response:
 - N. R. Vemburaj, *Evidence-Gated Autonomy: A Framework for Binding Autonomous Incident Response to Corroborated System Evidence*, IEEE Engineering, Technology & Innovation Conference (ETIC-2026), Los Angeles, December 2026.
 - N. R. Vemburaj, *AI-Driven Incident Management: The Complete Framework for Intelligent Detection, Autonomous Response, and Organizational Learning at Scale*, SGSH Publications, 2026. ISBN 978-9366313702.
 
+## For researchers and faculty
+
+RiskRoll Community is a small, readable implementation of evidence-gated change: act only on current, consistent health evidence, apply exactly the reviewed plan, and verify the result. The [Research Overview](https://github.com/narayana006/riskroll-community/blob/main/docs/RESEARCH-OVERVIEW.md) explains the design, its relation to the ETIC-2026 paper and the book, what has and has not been tested, and open research questions. Citation details are in [CITATION.cff](https://github.com/narayana006/riskroll-community/blob/main/CITATION.cff).
+
 ## Development
 
 ```bash

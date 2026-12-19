@@ -1,0 +1,36 @@
+cff-version: 1.2.0
+message: "If you use or refer to this software, please cite it as below."
+type: software
+title: "RiskRoll Community: Kubernetes Deployment health checks and safe manual rollback"
+authors:
+  - family-names: Vemburaj
+    given-names: Narayana Rajasekhar
+version: 0.2.1
+date-released: 2026-12-12
+license: AGPL-3.0-only
+repository-code: "https://github.com/narayana006/riskroll-community"
+url: "https://riskroll-site.vercel.app"
+keywords:
+  - kubernetes
+  - rollback
+  - deployment
+  - site reliability engineering
+  - evidence-gated automation
+references:
+  - type: conference-paper
+    title: "Evidence-Gated Autonomy: A Framework for Binding Autonomous Incident Response to Corroborated System Evidence"
+    authors:
+      - family-names: Vemburaj
+        given-names: Narayana Rajasekhar
+    conference:
+      name: "IEEE Engineering, Technology & Innovation Conference (ETIC-2026)"
+    year: 2026
+  - type: book
+    title: "AI-Driven Incident Management: The Complete Framework for Intelligent Detection, Autonomous Response, and Organizational Learning at Scale"
+    authors:
+      - family-names: Vemburaj
+        given-names: Narayana Rajasekhar
+    publisher:
+      name: SGSH Publications
+    isbn: "978-93-6631-370-2"
+    year: 2026
